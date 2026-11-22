@@ -12,6 +12,7 @@ Architecture & specs: [`architecture.md`](architecture.md) · [`api.md`](api.md)
 | :--- | :--- | :--- | :--- |
 | **M1** | `v0.2.0` — ML/AI, Quantization & Systems Pronunciation Lexicon | Curated technical phonetics lexicon, ampersand/brand normalization, plural/possessive boundary-safe matching within Kokoro's 510-phoneme budget, optional `TTS_PHONETICS_FILE` overlay, and table tests in `internal/tts/preprocess_test.go` pass `go test ./...`. | `v0.2.0` (`P1`, Small) |
 | **M2** | `v0.3.0` — Sample-Accurate Chapter Anchors & MCP `2026-07-28` Upgrade | Inline `[CHAPTER: <Title>]` WAV-sample timestamp resolution in `cmd/worker` and stateless MCP `2026-07-28` (`SEP-2663` Tasks + episode/chapter URI resources) in `internal/mcp` pass `go test ./...` and `go vet ./...`. | `v0.3.0` (`P2`, Medium) |
+| **M3** | `v0.4.0` — CI Parity, Firestore/GCS E2E & Migration Tests | `go test -race ./...`, worker Trivy `os,library`, SQLite `ensureColumn` upgrade tests, Firestore-emulator Port-conformance tests, and container-to-container ingest → worker → RSS E2E pass in `deploy/cloudbuild.yaml`. | `v0.4.0` (`P1`, Medium) |
 
 ## Milestone 1 — `v0.2.0`: ML/AI, Quantization & Systems Pronunciation Lexicon (`internal/tts/preprocess.go`)
 
@@ -32,6 +33,14 @@ Kokoro-82M (`sherpa-onnx`) handles standard English prose well, but mixed-case A
 - [ ] **P3.1 — Stateless Core & `2026-07-28` Discovery (`internal/mcp`):** Migrate `/mcp` from session-bound handshakes to the stateless `2026-07-28` protocol (`_meta`, `MCP-Protocol-Version` header, `server/discover`, cacheable tool/resource lists) so Cloud Run scales without session pinning.
 - [ ] **P3.2 — Async Synthesis via `SEP-2663` Tasks (`io.modelcontextprotocol/tasks`):** Return an MCP Task handle from episode creation so clients track or cancel async Kokoro-82M + `ffmpeg` Cloud Run Jobs (`tasks/get`, `tasks/update`, `tasks/cancel`) instead of polling `get_episode`.
 - [ ] **P3.3 — Episode & Chapter Resources (`podcast://shows/{id}/episodes/{ep}`):** Expose transcripts, `chapters.json`, and episode metadata as URI-addressed MCP Resources so AI clients can attach show context directly.
+
+## Milestone 3 — `v0.4.0`: CI Parity, Firestore/GCS E2E & Migration Tests
+
+Close the production-backend parity and CI testing gaps identified in the 2026-11-22 GKE testing audit.
+
+- [ ] **P4.1 (P1, 0.25d) — Race detector, worker Trivy `os,library`, and SQLite schema-migration tests:** Switch `go test ./...` to `go test -race ./...` in [`../deploy/cloudbuild.yaml`](../deploy/cloudbuild.yaml) and [`../scripts/gate.sh`](../scripts/gate.sh); change `podcaster-worker:ci` Trivy scan from `--pkg-types os` to `--pkg-types os,library`; add legacy-schema upgrade tests in [`../internal/store/sqlite_test.go`](../internal/store/sqlite_test.go) covering every `ensureColumn()` migration in [`../internal/store/sqlite.go`](../internal/store/sqlite.go). Accept: `go test -race ./...` and `deploy/cloudbuild.yaml` pass with legacy SQLite upgrade coverage.
+- [ ] **P4.2 (P1, 0.75d) — Firestore emulator `store.Store` Port-conformance suite & index check in CI:** Run a parameterized `store.Store` contract suite over both `SQLite` and a Firestore emulator container in [`../deploy/cloudbuild.yaml`](../deploy/cloudbuild.yaml), testing `CompareAndSwapStatus`, `ListFilter{OnlyDefault: true}`, `Delete` existence checks, and composite queries matching [`../deploy/firestore.indexes.json`](../deploy/firestore.indexes.json). Accept: identical contract suite passes against both `SQLite` and Firestore emulator in Cloud Build.
+- [ ] **P4.3 (P2, 0.5d) — Container-level ingest → worker → TTS/ffmpeg → RSS E2E smoke & escape-analysis rule:** Extend [`../deploy/cloudbuild.yaml`](../deploy/cloudbuild.yaml) beyond `/healthz` + `test -x sherpa-onnx` to run a real container-to-container ingest → worker synthesis (short Kokoro + `ffmpeg` sample or mock-TTS container run) → authenticated RSS + audio fetch E2E check, and add the E2E/prod → unit escape-analysis checklist to [`../AGENTS.md`](../AGENTS.md). Accept: Cloud Build executes the full server → worker → RSS E2E check and `AGENTS.md` enforces escape analysis.
 
 ## Unscheduled backlog
 
