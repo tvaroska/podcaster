@@ -52,6 +52,7 @@ set -a && source .env && set +a
 | `PIPER_MODEL` | — | Path to `.onnx` (required when `TTS_ENGINE=piper`) |
 | `PIPER_CONFIG` | — | Optional `.onnx.json` |
 | `FFMPEG_BIN` | `ffmpeg` | ffmpeg for MP3 encode + duration probe |
+| `TTS_PHONETICS_FILE` | — | Optional JSON pronunciation overlay (`{"term":"spoken"}` or `[{"term":"...","spoken":"...","case_insensitive":true}]`) merged over the compiled ML/AI & systems lexicon |
 | `DEFAULT_VOICE` | `af_heart` | Stored when the request omits `voice_id` |
 | `VOICE_ALLOWLIST` | empty | Comma-separated allowed `voice_id`s (e.g. `af_heart,af_bella,am_adam,am_fenrir,am_michael,bf_emma,bm_george`). Set this in production. |
 | `PODCAST_TITLE` | `Private Agent Briefing` | Default-show RSS title |

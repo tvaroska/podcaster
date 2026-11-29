@@ -3,6 +3,8 @@ package tts
 import (
 	"context"
 	"io"
+
+	"github.com/tvaroska/podcaster/internal/episode"
 )
 
 // Result is a synthesized audio stream plus metadata.
@@ -11,6 +13,7 @@ type Result struct {
 	ContentType     string
 	Extension       string
 	DurationSeconds float64
+	Chapters        []episode.Chapter
 }
 
 // Engine converts text to an audio enclosure.

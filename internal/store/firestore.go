@@ -212,6 +212,41 @@ func (s *Firestore) Update(ctx context.Context, ep *episode.Episode) error {
 	})
 }
 
+func (s *Firestore) MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error) {
+	ref := s.col().Doc(id)
+	var out *episode.Episode
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		out = nil
+		snap, err := tx.Get(ref)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return ErrNotFound
+			}
+			return err
+		}
+		var existing fsDoc
+		if err := snap.DataTo(&existing); err != nil {
+			return err
+		}
+		ep := fromDoc(existing)
+		origID := ep.ID
+		origCreatedAt := ep.CreatedAt
+		if err := fn(ep); err != nil {
+			out = fromDoc(existing)
+			return err
+		}
+		ep.ID = origID
+		ep.CreatedAt = origCreatedAt
+		doc := toDoc(ep)
+		if !existing.CreatedAt.IsZero() {
+			doc.CreatedAt = existing.CreatedAt.UTC()
+		}
+		out = fromDoc(doc)
+		return tx.Set(ref, doc)
+	})
+	return out, err
+}
+
 func (s *Firestore) CompareAndSwapStatus(ctx context.Context, id string, from, to episode.Status) (*episode.Episode, error) {
 	ref := s.col().Doc(id)
 	var out *episode.Episode

@@ -17,10 +17,11 @@ type PiperEngine struct {
 	Config       string
 	FFmpegBin    string
 	DefaultVoice string
+	Phonetics    []PhoneticEntry
 }
 
 func (p *PiperEngine) Synthesize(ctx context.Context, text, voiceID string) (*Result, error) {
-	chunks := Preprocess(text)
+	chunks := PreprocessWithOptions(text, PreprocessOptions{Overlay: p.Phonetics})
 	if len(chunks) == 0 {
 		return nil, fmt.Errorf("empty text after preprocessing")
 	}
@@ -53,12 +54,13 @@ func (p *PiperEngine) Synthesize(ctx context.Context, text, voiceID string) (*Re
 	wavs := make([]string, 0, len(chunks))
 	for i, chunk := range chunks {
 		wav := filepath.Join(tmp, fmt.Sprintf("part-%04d.wav", i))
-		if err := p.runPiper(ctx, chunk, model, cfg, wav); err != nil {
+		if err := p.runPiper(ctx, chunk.Text, model, cfg, wav); err != nil {
 			_ = os.RemoveAll(tmp)
 			return nil, err
 		}
 		wavs = append(wavs, wav)
 	}
+	chapters := resolveChunkChapters(chunks, wavs)
 	srcWAV := wavs[0]
 	if len(wavs) > 1 {
 		combined := filepath.Join(tmp, "combined.wav")
@@ -89,6 +91,7 @@ func (p *PiperEngine) Synthesize(ctx context.Context, text, voiceID string) (*Re
 		},
 		ContentType: "audio/mpeg",
 		Extension:   "mp3",
+		Chapters:    chapters,
 	}, nil
 }
 

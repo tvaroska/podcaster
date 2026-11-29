@@ -72,6 +72,14 @@ type ListFilter struct {
 	Offset      int
 }
 
+// CancelledErrorPrefix marks a FAILED episode whose async synthesis task was cancelled by a client.
+const CancelledErrorPrefix = "cancelled:"
+
+// IsCancelledMessage reports whether an episode's ErrorMessage represents client cancellation.
+func IsCancelledMessage(errMsg string) bool {
+	return len(errMsg) >= len(CancelledErrorPrefix) && errMsg[:len(CancelledErrorPrefix)] == CancelledErrorPrefix
+}
+
 // PublicStatus maps internal PENDING onto the documented QUEUED value.
 func (e *Episode) PublicStatus() Status {
 	if e.Status == StatusPending {

@@ -1,22 +1,58 @@
 # Google Cloud Build CI/CD pipeline for Podcaster (S3-infra-33)
 #
-# Runs `go vet` and `go test ./...` before building the `server` and `worker`
-# container images. On tag pushes (`TAG_NAME` set) or manual submissions with
-# `_TAG` / `_PUSH=true`, pushes `:${RESOLVED_TAG}` and `:latest` to Artifact Registry.
+# Runs `go vet`, `go test -race ./...`, zero-CGO build check, Firestore emulator
+# Store Port conformance, container-to-container ingest -> Kokoro worker -> RSS/MCP
+# E2E smoke, and Trivy os+library vulnerability scans before pushing release images.
 steps:
   - id: go-vet-and-test
     name: golang:1.26-bookworm
     waitFor: ["-"]
     entrypoint: bash
-    env:
-      - CGO_ENABLED=0
     args:
       - -c
       - |
         set -euo pipefail
         test -z "$$(gofmt -s -l .)"
         go vet ./...
-        go test ./...
+        go test -race ./...
+        CGO_ENABLED=0 go build -o /dev/null ./cmd/server
+        CGO_ENABLED=0 go build -o /dev/null ./cmd/worker
+
+  - id: verify-firestore-emulator-contract
+    name: gcr.io/cloud-builders/docker
+    waitFor:
+      - go-vet-and-test
+    entrypoint: bash
+    args:
+      - -c
+      - |
+        set -euo pipefail
+        docker run -d --name podcaster-firestore-emu \
+          gcr.io/google.com/cloudsdktool/google-cloud-cli:emulators \
+          gcloud emulators firestore start --host-port=0.0.0.0:8085
+        trap "docker rm -f podcaster-firestore-emu podcaster-fs-test >/dev/null 2>&1 || true" EXIT
+        READY=0
+        for i in $$(seq 1 45); do
+          if docker run --rm --network="container:podcaster-firestore-emu" --entrypoint curl gcr.io/cloud-builders/docker -fsS http://127.0.0.1:8085/ >/dev/null; then
+            echo "Firestore emulator ready on attempt $$i"
+            READY=1
+            break
+          fi
+          sleep 1
+        done
+        if [[ "$${READY}" -ne 1 ]]; then
+          docker logs podcaster-firestore-emu || true
+          exit 1
+        fi
+        docker create --name podcaster-fs-test \
+          --network="container:podcaster-firestore-emu" \
+          -e FIRESTORE_EMULATOR_HOST=127.0.0.1:8085 \
+          -e PODCASTER_REQUIRE_FIRESTORE_EMULATOR=1 \
+          -w /tmp/workspace \
+          golang:1.26-bookworm \
+          go test -race -v ./internal/store -run TestFirestore
+        docker cp /workspace podcaster-fs-test:/tmp/
+        docker start -a podcaster-fs-test
 
   - id: pull-cache
     name: gcr.io/cloud-builders/docker
@@ -79,21 +115,125 @@ steps:
         WORKER_UID="$$(docker run --rm --entrypoint id podcaster-worker:ci -u)"
         test "$${WORKER_UID}" = "65532"
         docker run --rm --entrypoint test podcaster-worker:ci -x /opt/sherpa-onnx/bin/sherpa-onnx-offline-tts
-        echo "Starting podcaster-smoke server container and probing /healthz..."
+
+        echo "Starting container-to-container ingest -> Kokoro worker -> RSS/MCP E2E smoke..."
+        docker volume create podcaster-e2e-data >/dev/null
+        trap "docker rm -f podcaster-smoke >/dev/null 2>&1 || true; docker volume rm -f podcaster-e2e-data >/dev/null 2>&1 || true" EXIT
+        docker run --rm --user 0 -v podcaster-e2e-data:/data --entrypoint sh podcaster-worker:ci \
+          -c "chown -R 65532:65532 /data && chmod 0775 /data"
+
+        # Server runs with an unavailable piper binary so ingest persists the episode cleanly
+        # without mocking synthesis, allowing podcaster-worker:ci to synthesize it with Kokoro-82M.
         docker run -d --name podcaster-smoke \
+          -v podcaster-e2e-data:/data \
           -e SQLITE_PATH=/data/podcaster.db \
           -e LOCAL_DATA_DIR=/data \
+          -e PUBLIC_BASE_URL=http://127.0.0.1:8080 \
+          -e TTS_ENGINE=piper \
+          -e PIPER_BIN=/nonexistent-piper \
+          -e PIPER_MODEL=/nonexistent.onnx \
+          -e AGENT_API_KEY=e2e-agent-key \
+          -e FEED_USERNAME=e2euser \
+          -e FEED_PASSWORD=e2epass \
+          -e FEED_TOKEN=e2etoken \
           podcaster-server:ci
-        trap "docker rm -f podcaster-smoke >/dev/null 2>&1 || true" EXIT
+
+        smoke_curl() {
+          docker run --rm --network="container:podcaster-smoke" --entrypoint curl gcr.io/cloud-builders/docker "$$@"
+        }
+
+        READY=0
         for i in $$(seq 1 20); do
-          if docker run --rm --network="container:podcaster-smoke" --entrypoint curl gcr.io/cloud-builders/docker -fsS http://127.0.0.1:8080/healthz >/dev/null; then
-            echo "Health probe passed on attempt $$i"
-            exit 0
+          if smoke_curl -fsS http://127.0.0.1:8080/healthz >/dev/null && smoke_curl -fsS http://127.0.0.1:8080/readyz >/dev/null; then
+            echo "Health and readiness probes passed on attempt $$i"
+            READY=1
+            break
           fi
           sleep 1
         done
-        docker logs podcaster-smoke || true
-        exit 1
+        if [[ "$${READY}" -ne 1 ]]; then
+          docker logs podcaster-smoke || true
+          exit 1
+        fi
+
+        echo "Ingesting episode with inline chapters..."
+        CREATE_RESP="$$(smoke_curl -fsS -X POST http://127.0.0.1:8080/v1/episodes \
+          -H 'Authorization: Bearer e2e-agent-key' \
+          -H 'Content-Type: application/json' \
+          -d '{"title":"CI E2E Briefing","content":"[CHAPTER: Intro] Good morning from NVIDIA and OpenAI.\n\n[CHAPTER: Closing] Tech & AI synthesis complete."}')"
+        EP_ID="$$(printf '%s' "$${CREATE_RESP}" | grep -oE 'ep_[a-f0-9]+' | head -n1)"
+        test -n "$${EP_ID}"
+        echo "Ingested episode_id=$${EP_ID}"
+
+        # Wait for the server's in-process worker to exit fast on /nonexistent-piper (FAILED)
+        # before launching the real Kokoro worker container.
+        for i in $$(seq 1 20); do
+          STATUS_BODY="$$(smoke_curl -fsS -H 'Authorization: Bearer e2e-agent-key' "http://127.0.0.1:8080/v1/episodes/$${EP_ID}")"
+          if printf '%s' "$${STATUS_BODY}" | grep -q '"status":"FAILED"'; then
+            break
+          fi
+          sleep 0.5
+        done
+
+        echo "Running podcaster-worker:ci (Kokoro-82M + ffmpeg) for $${EP_ID}..."
+        docker run --rm \
+          -v podcaster-e2e-data:/data \
+          -e SQLITE_PATH=/data/podcaster.db \
+          -e LOCAL_DATA_DIR=/data \
+          -e EPISODE_ID="$${EP_ID}" \
+          -e AGENT_API_KEY=e2e-agent-key \
+          -e FEED_USERNAME=e2euser \
+          -e FEED_PASSWORD=e2epass \
+          -e FEED_TOKEN=e2etoken \
+          podcaster-worker:ci
+
+        FINAL_EP="$$(smoke_curl -fsS -H 'Authorization: Bearer e2e-agent-key' "http://127.0.0.1:8080/v1/episodes/$${EP_ID}")"
+        echo "Final episode JSON: $${FINAL_EP}"
+        printf '%s' "$${FINAL_EP}" | grep -q '"status":"READY"'
+        printf '%s' "$${FINAL_EP}" | grep -q '"Closing"'
+
+        echo "Verifying authenticated RSS feed, chapters.json, and MP3 enclosure..."
+        RSS_XML="$$(smoke_curl -fsS -u e2euser:e2epass http://127.0.0.1:8080/podcast.xml)"
+        printf '%s' "$${RSS_XML}" | grep -q "<enclosure"
+        printf '%s' "$${RSS_XML}" | grep -q "$${EP_ID}.mp3"
+        printf '%s' "$${RSS_XML}" | grep -q "<psc:chapter"
+        printf '%s' "$${RSS_XML}" | grep -q "Closing"
+
+        CHAPTERS_JSON="$$(smoke_curl -fsS -u e2euser:e2epass "http://127.0.0.1:8080/episodes/$${EP_ID}/chapters.json")"
+        printf '%s' "$${CHAPTERS_JSON}" | grep -q '"version":"1.2.0"'
+        printf '%s' "$${CHAPTERS_JSON}" | grep -q '"Intro"'
+        printf '%s' "$${CHAPTERS_JSON}" | grep -q '"Closing"'
+
+        AUDIO_META="$$(smoke_curl -fsS -u e2euser:e2epass -o /dev/null -w '%{http_code} %{size_download}' "http://127.0.0.1:8080/audio/$${EP_ID}.mp3")"
+        AUDIO_CODE="$${AUDIO_META%% *}"
+        AUDIO_BYTES="$${AUDIO_META##* }"
+        test "$${AUDIO_CODE}" = "200"
+        test "$${AUDIO_BYTES}" -gt 1000
+        echo "Verified MP3 audio delivery ($${AUDIO_BYTES} bytes)"
+
+        echo "Verifying stateless MCP 2026-07-28 server/discover and SEP-2663 tasks/get..."
+        MCP_DISC="$$(smoke_curl -fsS -i -X POST http://127.0.0.1:8080/mcp \
+          -H 'Authorization: Bearer e2e-agent-key' \
+          -H 'Content-Type: application/json' \
+          -H 'Accept: application/json, text/event-stream' \
+          -H 'MCP-Protocol-Version: 2026-07-28' \
+          -H 'Mcp-Method: server/discover' \
+          -d '{"jsonrpc":"2.0","id":1,"method":"server/discover","params":{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}}}')"
+        printf '%s' "$${MCP_DISC}" | grep -q 'io.modelcontextprotocol/tasks'
+        if printf '%s' "$${MCP_DISC}" | grep -qi '^mcp-session-id:'; then
+          echo "ERROR: stateless MCP returned Mcp-Session-Id header" >&2
+          exit 1
+        fi
+
+        MCP_TASK="$$(smoke_curl -fsS -X POST http://127.0.0.1:8080/mcp \
+          -H 'Authorization: Bearer e2e-agent-key' \
+          -H 'Content-Type: application/json' \
+          -H 'Accept: application/json, text/event-stream' \
+          -H 'MCP-Protocol-Version: 2026-07-28' \
+          -H 'Mcp-Method: tasks/get' \
+          -d "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/get\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{}},\"taskId\":\"$${EP_ID}\"}}")"
+        printf '%s' "$${MCP_TASK}" | grep -q '"status":"completed"'
+        echo "Container-to-container E2E smoke passed!"
 
   - id: trivy-vulnerability-scan
     name: gcr.io/cloud-builders/docker
@@ -116,7 +256,7 @@ steps:
           -v /var/run/docker.sock:/var/run/docker.sock \
           aquasec/trivy:0.58.1 image \
           --scanners vuln \
-          --pkg-types os \
+          --pkg-types os,library \
           --severity HIGH,CRITICAL \
           --ignore-unfixed \
           --exit-code 1 \
@@ -125,6 +265,7 @@ steps:
   - id: push-release-images
     name: gcr.io/cloud-builders/docker
     waitFor:
+      - verify-firestore-emulator-contract
       - verify-nonroot-and-healthcheck
       - trivy-vulnerability-scan
     entrypoint: bash

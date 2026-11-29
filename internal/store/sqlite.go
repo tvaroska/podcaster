@@ -230,6 +230,51 @@ WHERE id=?`,
 	return nil
 }
 
+func (s *SQLite) MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `SELECT `+episodeColumns+` FROM episodes WHERE id = ?`, id)
+	ep, err := scanEpisode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	origID := ep.ID
+	origCreatedAt := ep.CreatedAt
+	if err := fn(ep); err != nil {
+		return ep, err
+	}
+	ep.ID = origID
+	ep.CreatedAt = origCreatedAt
+
+	chaptersJSON, err := marshalChapters(ep.Chapters)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.ExecContext(ctx, `
+UPDATE episodes SET
+    podcast_id=?, title=?, description=?, script_text=?, category=?, voice_id=?, image_url=?, chapters_json=?,
+    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, published_at=?
+WHERE id=?`,
+		ep.PodcastID, ep.Title, ep.Description, ep.ScriptText, ep.Category, ep.VoiceID, ep.ImageURL, chaptersJSON,
+		string(ep.Status), ep.AudioURI,
+		ep.DurationSeconds, ep.FileSizeBytes, ep.ContentType, ep.ErrorMessage,
+		formatTimePtr(ep.PublishedAt), ep.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return ep, nil
+}
+
 func (s *SQLite) CompareAndSwapStatus(ctx context.Context, id string, from, to episode.Status) (*episode.Episode, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {

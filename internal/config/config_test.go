@@ -228,3 +228,22 @@ func TestAdminAPIKeyAndEffectiveAdminKey(t *testing.T) {
 		t.Fatalf("expected EffectiveAdminKey to return super-admin-key, got %q", got)
 	}
 }
+
+func TestTTSPhoneticsFileEnv(t *testing.T) {
+	t.Setenv("AGENT_API_KEY", "k")
+	t.Setenv("FEED_USERNAME", "u")
+	t.Setenv("FEED_PASSWORD", "p")
+	t.Setenv("STORE_BACKEND", "sqlite")
+	t.Setenv("STORAGE_BACKEND", "local")
+	t.Setenv("JOB_BACKEND", "local")
+	t.Setenv("TTS_ENGINE", "mock")
+	t.Setenv("TTS_PHONETICS_FILE", "  /etc/podcaster/phonetics.json  ")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if c.TTSPhoneticsFile != "/etc/podcaster/phonetics.json" {
+		t.Fatalf("TTSPhoneticsFile=%q, want /etc/podcaster/phonetics.json", c.TTSPhoneticsFile)
+	}
+}

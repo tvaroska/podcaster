@@ -2,8 +2,11 @@ package tts
 
 import (
 	"encoding/binary"
+	"math"
 	"os"
 	"time"
+
+	"github.com/tvaroska/podcaster/internal/episode"
 )
 
 const (
@@ -53,6 +56,109 @@ func PolishChunkWAV(path string, trailingSilence time.Duration) error {
 
 	out := encodePCM16MonoWAV(sampleRate, samples)
 	return os.WriteFile(path, out, 0o644)
+}
+
+// WAVSampleStats parses a PCM RIFF WAVE file header and returns its sample rate
+// and exact sample frame count without decoding sample values.
+func WAVSampleStats(path string) (sampleRate int, numFrames int64, ok bool) {
+	b, err := os.ReadFile(path)
+	if err != nil || len(b) < 44 {
+		return 0, 0, false
+	}
+	if string(b[0:4]) != "RIFF" || string(b[8:12]) != "WAVE" {
+		return 0, 0, false
+	}
+	pos := 12
+	var (
+		foundFmt bool
+		audioFmt uint16
+		channels uint16
+		rate     uint32
+		bits     uint16
+		dataLen  int
+	)
+	for pos+8 <= len(b) {
+		chunkID := string(b[pos : pos+4])
+		chunkSize := int(binary.LittleEndian.Uint32(b[pos+4 : pos+8]))
+		pos += 8
+		if chunkSize < 0 || pos+chunkSize > len(b) {
+			return 0, 0, false
+		}
+		switch chunkID {
+		case "fmt ":
+			if chunkSize < 16 {
+				return 0, 0, false
+			}
+			payload := b[pos : pos+chunkSize]
+			audioFmt = binary.LittleEndian.Uint16(payload[0:2])
+			channels = binary.LittleEndian.Uint16(payload[2:4])
+			rate = binary.LittleEndian.Uint32(payload[4:8])
+			bits = binary.LittleEndian.Uint16(payload[14:16])
+			foundFmt = true
+		case "data":
+			dataLen = chunkSize
+		}
+		pos += chunkSize
+		if chunkSize%2 == 1 && pos < len(b) {
+			pos++
+		}
+	}
+	bytesPerFrame := int(channels) * int(bits/8)
+	if !foundFmt || audioFmt != 1 || channels == 0 || rate == 0 || bytesPerFrame <= 0 || dataLen < bytesPerFrame {
+		return 0, 0, false
+	}
+	return int(rate), int64(dataLen / bytesPerFrame), true
+}
+
+// resolveChunkChapters computes exact chapter start timestamps from cumulative
+// synthesized WAV sample frames across chunks prior to ffmpeg mastering.
+func resolveChunkChapters(chunks []Chunk, wavPaths []string) []episode.Chapter {
+	hasMarkers := false
+	for _, ch := range chunks {
+		if ch.ChapterTitle != "" {
+			hasMarkers = true
+			break
+		}
+	}
+	if !hasMarkers || len(chunks) != len(wavPaths) {
+		return nil
+	}
+
+	var (
+		chapters   []episode.Chapter
+		baseRate   int
+		cumFrames  int64
+		cumSeconds float64
+		mixedRates bool
+	)
+	for i, ch := range chunks {
+		if ch.ChapterTitle != "" {
+			startSec := cumSeconds
+			if !mixedRates && baseRate > 0 {
+				startSec = float64(cumFrames) / float64(baseRate)
+			}
+			chapters = append(chapters, episode.Chapter{
+				StartSeconds: math.Round(startSec*100) / 100,
+				Title:        ch.ChapterTitle,
+			})
+		}
+		rate, frames, ok := WAVSampleStats(wavPaths[i])
+		if !ok || rate <= 0 {
+			continue
+		}
+		if baseRate == 0 {
+			baseRate = rate
+		} else if rate != baseRate && !mixedRates {
+			cumSeconds = float64(cumFrames) / float64(baseRate)
+			mixedRates = true
+		}
+		if mixedRates {
+			cumSeconds += float64(frames) / float64(rate)
+		} else {
+			cumFrames += frames
+		}
+	}
+	return chapters
 }
 
 func parsePCM16MonoWAV(b []byte) (sampleRate int, samples []int16, ok bool) {

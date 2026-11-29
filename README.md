@@ -163,7 +163,7 @@ Channel includes `<itunes:block>yes</itunes:block>` so public directories should
 
 ## Agent / MCP
 
-Streamable HTTP at `/mcp`, same Bearer token as REST.
+Stateless Streamable HTTP (`MCP 2026-07-28`) at `POST /mcp` (no session pinning across replicas), same Bearer token as REST. Supports `server/discover`, cacheable tool/resource lists, `SEP-2663` async synthesis Tasks (`io.modelcontextprotocol/tasks`: `tasks/get`, `tasks/update`, `tasks/cancel`, `tasks/list`), and `podcast://shows/{show_id}/episodes/{episode_id}[/transcript|/chapters.json]` Resources.
 
 Claude Desktop / Claude Code (`claude_desktop_config.json`):
 
@@ -200,7 +200,7 @@ REST equivalents: `POST /v1/podcasts`, `PATCH /v1/podcasts/{id}`, `GET /v1/podca
 
 ## Voices & audio pipeline
 
-The production worker image bundles **[Kokoro-82M v1.0](https://huggingface.co/hexgrad/Kokoro-82M)** (`kokoro-multi-lang-v1_0`) via [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) (`TTS_ENGINE=kokoro`, `DEFAULT_VOICE=af_heart`, `KOKORO_SPEED=0.95`). By default, `af_heart` blends `0.7 * af_heart + 0.3 * af_bella` for warmer narration (custom blends like `af_heart:0.7,af_bella:0.3` or `0.7*af_heart+0.3*af_bella` are also supported). Before synthesis, the worker strips SSML and Markdown formatting, spaces initialisms (`ILRS` → `I L R S`), applies phonetic overrides (`Chang'e` → `Chahng-uh`, `Lavochkin` → `Lah-votch-keen`), adds structural pause cues, splits the script along abbreviation-aware sentence and paragraph boundaries (`<= 500` runes per chunk), synthesizes each chunk at 24 kHz with 8 ms linear boundary fades plus 300 ms sentence / 700 ms paragraph silence, and masters the concatenated audio with `ffmpeg` (`highpass=f=80`, 6–8 kHz de-essing EQ, 2:1 downward compression `30ms/100ms`, `loudnorm=I=-19:TP=-1.0:LRA=11`, 128 kbps 24 kHz mono MP3).
+The production worker image bundles **[Kokoro-82M v1.0](https://huggingface.co/hexgrad/Kokoro-82M)** (`kokoro-multi-lang-v1_0`) via [`sherpa-onnx`](https://github.com/k2-fsa/sherpa-onnx) (`TTS_ENGINE=kokoro`, `DEFAULT_VOICE=af_heart`, `KOKORO_SPEED=0.95`). By default, `af_heart` blends `0.7 * af_heart + 0.3 * af_bella` for warmer narration (custom blends like `af_heart:0.7,af_bella:0.3` or `0.7*af_heart+0.3*af_bella` are also supported). Before synthesis, the worker extracts inline `[CHAPTER: <Title>]` markers (resolved to exact WAV sample-frame timestamps prior to mastering), strips SSML and Markdown formatting, normalizes ampersands (`Tech & AI`, `R&D`, `Q&A`, `M&A`), applies a curated ML/AI, quantization, runtime & silicon pronunciation lexicon (`NVIDIA` → `Envidia`, `NVLink` → `N V Link`, `OpenAI` → `Open A I`, `vLLM` → `V L L M`, `LoRA` → `Laura`, plus optional JSON overrides via `TTS_PHONETICS_FILE`), enforces Kokoro's 510-phoneme chunk budget after expansion, synthesizes each chunk at 24 kHz with 8 ms linear boundary fades plus 300 ms sentence / 700 ms paragraph silence, and masters the concatenated audio with `ffmpeg` (`highpass=f=80`, 6–8 kHz de-essing EQ, 2:1 downward compression `30ms/100ms`, `loudnorm=I=-19:TP=-1.0:LRA=11`, 128 kbps 24 kHz mono MP3).
 
 Built-in English `voice_id` values in `kokoro-multi-lang-v1_0`:
 
@@ -236,6 +236,7 @@ make build
 | `STORAGE_BACKEND` | `local` | `gcs` in GCP |
 | `JOB_BACKEND` | `local` | `cloudrun` on the **service** only |
 | `TTS_ENGINE` | `mock` | `kokoro` (or `piper`) on the **worker** image |
+| `TTS_PHONETICS_FILE` | — | Optional JSON pronunciation lexicon overlay merged on top of compiled defaults |
 | `KOKORO_THREADS` | `2` | CPU threads per `sherpa-onnx-offline-tts` process |
 | `KOKORO_CONCURRENCY` | `1` | Parallel Kokoro chunk processes (`<= 1` runs sequentially). Size so `KOKORO_CONCURRENCY × KOKORO_THREADS ≤ vCPU`. |
 | `DEFAULT_VOICE` | `af_heart` | Default narrator (`af_heart`, `af_bella`, `am_adam`, `am_fenrir`, `am_michael`, `bf_emma`, `bm_george`, …) |

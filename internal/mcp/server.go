@@ -18,7 +18,7 @@ import (
 	"github.com/tvaroska/podcaster/internal/store"
 )
 
-const Version = "0.1.0"
+const Version = "0.4.0"
 
 func principalOrAdmin(ctx context.Context) auth.Principal {
 	if p, ok := auth.PrincipalFrom(ctx); ok && p.Role != "" {
@@ -40,11 +40,12 @@ type publishInput struct {
 
 // PublishOutput is the output of the publish_agent_update tool.
 type PublishOutput struct {
-	Status    string `json:"status" jsonschema:"QUEUED on success"`
-	EpisodeID string `json:"episode_id" jsonschema:"Assigned episode identifier"`
-	PodcastID string `json:"podcast_id,omitempty" jsonschema:"Show identifier when published to a per-user show"`
-	CreatedAt string `json:"created_at" jsonschema:"Creation timestamp in RFC3339 format"`
-	Message   string `json:"message" jsonschema:"Human-readable confirmation"`
+	Status    string      `json:"status" jsonschema:"QUEUED on success"`
+	EpisodeID string      `json:"episode_id" jsonschema:"Assigned episode identifier"`
+	PodcastID string      `json:"podcast_id,omitempty" jsonschema:"Show identifier when published to a per-user show"`
+	CreatedAt string      `json:"created_at" jsonschema:"Creation timestamp in RFC3339 format"`
+	Message   string      `json:"message" jsonschema:"Human-readable confirmation"`
+	Task      *TaskHandle `json:"task,omitempty" jsonschema:"SEP-2663 async synthesis task handle"`
 }
 
 type publishOutput = PublishOutput
@@ -200,13 +201,32 @@ func toPodcastOutput(baseURL string, p *podcast.Podcast) CreatePodcastOutput {
 	}
 }
 
-// NewServer builds an MCP server exposing podcast tools.
+// NewServer builds a stateless-ready MCP 2026-07-28 server exposing podcast tools,
+// SEP-2663 async synthesis tasks, and podcast:// show/episode/chapter URI resources.
 func NewServer(a *app.App) *mcpsdk.Server {
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{
 		Name:    "podcaster",
 		Version: Version,
 		Title:   "Private Podcast Platform",
-	}, nil)
+	}, &mcpsdk.ServerOptions{
+		Capabilities: &mcpsdk.ServerCapabilities{
+			Tools:     &mcpsdk.ToolCapabilities{},
+			Resources: &mcpsdk.ResourceCapabilities{},
+			Extensions: map[string]any{
+				TasksExtensionURI: map[string]any{
+					"requests": map[string]any{
+						"tools": map[string]any{"call": map[string]any{}},
+					},
+					"get":    map[string]any{},
+					"update": map[string]any{},
+					"cancel": map[string]any{},
+					"list":   map[string]any{},
+				},
+			},
+		},
+		SchemaCache:  mcpsdk.NewSchemaCache(),
+		SetCacheable: setCacheablePolicy,
+	})
 
 	mcpsdk.AddTool(s, &mcpsdk.Tool{
 		Name:        "publish_agent_update",
@@ -252,15 +272,20 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			}
 			return nil, PublishOutput{}, err
 		}
+		handle := toTaskHandle(ep)
 		out := PublishOutput{
 			Status:    string(ep.PublicStatus()),
 			EpisodeID: ep.ID,
 			PodcastID: ep.PodcastID,
 			CreatedAt: ep.CreatedAt.UTC().Format(time.RFC3339),
 			Message:   "Batch job initialized. Episode will appear in the feed once synthesis completes.",
+			Task:      &handle,
 		}
 		body, _ := json.Marshal(out)
 		return &mcpsdk.CallToolResult{
+			Meta: mcpsdk.Meta{
+				RelatedTaskMetaKey: map[string]any{"taskId": ep.ID},
+			},
 			Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(body)}},
 		}, out, nil
 	})
@@ -628,12 +653,19 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}, out, nil
 	})
 
+	registerTaskMethods(s, a)
+	registerResources(s, a)
+
 	return s
 }
 
-// HTTPHandler serves MCP over Streamable HTTP at a single endpoint.
+// HTTPHandler serves stateless MCP 2026-07-28 over Streamable HTTP at a single endpoint
+// (no session pinning across Cloud Run / GKE replicas).
 func HTTPHandler(s *mcpsdk.Server) http.Handler {
 	return mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server {
 		return s
-	}, nil)
+	}, &mcpsdk.StreamableHTTPOptions{
+		Stateless:    true,
+		JSONResponse: true,
+	})
 }

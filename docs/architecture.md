@@ -42,7 +42,7 @@ Podcaster turns text posted by an agent into private, password-protected podcast
 | Shows | `POST/GET /v1/podcasts`, `GET/PATCH/PUT /v1/podcasts/{id}`, `POST /v1/podcasts/{id}/rotate` | Bearer (Super Key for create/list; Super Key or show `submit_key` for get/update/rotate) |
 | Ingest | `POST /v1/episodes`, `POST /v1/podcasts/{id}/episodes` | Bearer (Super Key, default `AGENT_API_KEY`, or show `submit_key`) |
 | Episodes | `GET /v1/episodes`, `GET/PATCH/PUT /v1/episodes/{id}` | Bearer (scoped to caller's key tier) |
-| MCP | `GET\|POST\|DELETE /mcp` | Bearer (3-tier key hierarchy) |
+| MCP | `POST /mcp` (stateless `2026-07-28`; `GET`/`DELETE` → `405`) | Bearer (3-tier key hierarchy) |
 | Default feed | `GET /podcast.xml` (alias `/feed.xml`) | `FEED_*` Basic or `?token=` |
 | Default audio / chapters | `GET /audio/{id}.mp3`, `GET /episodes/{id}/chapters.json` | same |
 | Per-show feed | `GET /p/{id}/podcast.xml` | that show's Basic or token |
@@ -60,11 +60,11 @@ RSS is rendered on each request from `READY` episodes of **that show**. Default 
 
 ### Data plane (`cmd/worker`)
 
-1. CAS `PENDING` → `PROCESSING` so duplicate executions do not synthesize twice.
-2. Strip SSML and Markdown formatting, normalize whitespace, and split into paragraph- and sentence-aware chunks (<= 500 runes).
-3. Kokoro-82M via `sherpa-onnx` (or Piper / mock) → WAV → 128 kbps 24 kHz mono MP3 mastered to `-16 LUFS` via ffmpeg.
+1. CAS `PENDING` → `PROCESSING` so duplicate executions do not synthesize twice (cancelled `FAILED` episodes with `"cancelled:"` error prefix are skipped).
+2. Extract inline `[CHAPTER: <Title>]` markers, strip SSML and Markdown formatting, expand ML/AI & systems phonetics (plus optional `TTS_PHONETICS_FILE` overlay), and split into paragraph- and sentence-aware chunks within `<= 500` runes and Kokoro's 510-phoneme budget.
+3. Kokoro-82M via `sherpa-onnx` (or Piper / mock) → WAV → resolve exact sample-accurate chapter timestamps from cumulative WAV frames → 128 kbps 24 kHz mono MP3 mastered to `-19 LUFS` via ffmpeg.
 4. Upload `audio/<episode_id>.mp3` (object key is episode id, not show id).
-5. `READY` with duration and byte size, or `FAILED` with `error_message`.
+5. Re-read current episode state (honoring concurrent cancellation or metadata edits), merge resolved chapters, and mark `READY` with duration and byte size, or `FAILED` with `error_message`.
 
 Cloud Run Jobs: 2 vCPU, 2 GiB, no GPU. First execution after deploy is often 2–3 minutes (image pull).
 

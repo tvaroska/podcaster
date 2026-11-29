@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/tvaroska/podcaster/internal/episode"
@@ -60,6 +61,10 @@ func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episo
 		return nil, nil
 
 	case episode.StatusFailed:
+		if episode.IsCancelledMessage(ep.ErrorMessage) {
+			log.Info("skip cancelled episode", "reason", ep.ErrorMessage)
+			return nil, nil
+		}
 		log.Info("retrying failed episode", "prev_error", ep.ErrorMessage)
 		claimed, err := w.Store.CompareAndSwapStatus(ctx, id, episode.StatusFailed, episode.StatusProcessing)
 		if err != nil {
@@ -177,26 +182,70 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 	}
 
 	now := time.Now().UTC()
-	ep.Status = episode.StatusReady
-	ep.AudioURI = key
-	ep.FileSizeBytes = n
-	ep.ContentType = result.ContentType
-	ep.DurationSeconds = duration
-	ep.PublishedAt = &now
-	ep.ErrorMessage = ""
-	if err := w.Store.Update(ctx, ep); err != nil {
+	var errSkipPublish = errors.New("episode cancelled or no longer processing")
+	published, err := w.Store.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
+		if cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage) {
+			return errSkipPublish
+		}
+		if len(result.Chapters) > 0 {
+			cur.Chapters = mergeResolvedChapters(cur.Chapters, result.Chapters)
+		}
+		cur.Status = episode.StatusReady
+		cur.AudioURI = key
+		cur.FileSizeBytes = n
+		cur.ContentType = result.ContentType
+		cur.DurationSeconds = duration
+		cur.PublishedAt = &now
+		cur.ErrorMessage = ""
+		return nil
+	})
+	if errors.Is(err, errSkipPublish) {
+		log.Info("episode cancelled or transitioned during synthesis; skipping publish")
+		return nil
+	}
+	if err != nil {
 		return fmt.Errorf("mark ready: %w", err)
 	}
-	log.Info("episode published", "bytes", n, "duration", duration, "key", key)
+	log.Info("episode published", "bytes", n, "duration", duration, "key", key, "chapters", len(published.Chapters))
 	return nil
 }
 
+func mergeResolvedChapters(existing, resolved []episode.Chapter) []episode.Chapter {
+	byTitle := make(map[string]episode.Chapter, len(existing))
+	for _, ch := range existing {
+		key := strings.ToLower(strings.TrimSpace(ch.Title))
+		if key != "" {
+			byTitle[key] = ch
+		}
+	}
+	out := make([]episode.Chapter, len(resolved))
+	for i, ch := range resolved {
+		if prev, ok := byTitle[strings.ToLower(strings.TrimSpace(ch.Title))]; ok {
+			if ch.URL == "" {
+				ch.URL = prev.URL
+			}
+			if ch.ImageURL == "" {
+				ch.ImageURL = prev.ImageURL
+			}
+		}
+		out[i] = ch
+	}
+	return out
+}
+
 func (w *Worker) fail(ctx context.Context, ep *episode.Episode, cause error) error {
-	ep.Status = episode.StatusFailed
-	ep.ErrorMessage = cause.Error()
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := w.Store.Update(failCtx, ep); err != nil {
+	var errKeepTerminal = errors.New("preserve terminal status")
+	_, err := w.Store.MutateEpisode(failCtx, ep.ID, func(cur *episode.Episode) error {
+		if cur.Status == episode.StatusReady || (cur.Status == episode.StatusFailed && episode.IsCancelledMessage(cur.ErrorMessage)) {
+			return errKeepTerminal
+		}
+		cur.Status = episode.StatusFailed
+		cur.ErrorMessage = cause.Error()
+		return nil
+	})
+	if err != nil && !errors.Is(err, errKeepTerminal) {
 		w.logger().Error("failed to persist FAILED status", "episode_id", ep.ID, "err", err, "cause", cause)
 	}
 	return cause

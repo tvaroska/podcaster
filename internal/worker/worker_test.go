@@ -3,6 +3,7 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -346,5 +347,201 @@ func TestProcessFallbackMP3Duration(t *testing.T) {
 	}
 	if got.DurationSeconds <= 0 {
 		t.Fatalf("expected positive fallback duration, got %v", got.DurationSeconds)
+	}
+}
+
+type chaptersEngine struct {
+	mp3      []byte
+	chapters []episode.Chapter
+}
+
+func (e chaptersEngine) Synthesize(_ context.Context, _, _ string) (*tts.Result, error) {
+	return &tts.Result{
+		Reader:          io.NopCloser(bytes.NewReader(e.mp3)),
+		ContentType:     "audio/mpeg",
+		Extension:       "mp3",
+		DurationSeconds: 120,
+		Chapters:        e.chapters,
+	}, nil
+}
+
+func TestProcessPersistsResolvedChaptersAndSkipsCancelled(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	blob, err := storage.OpenLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp3, err := os.ReadFile(findBeep(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	ep := &episode.Episode{
+		ID:         "ep_chapters",
+		Title:      "Chaptered Briefing",
+		ScriptText: "[CHAPTER: Intro]\nHello.\n[CHAPTER: Deep Dive]\nDetails.",
+		Chapters: []episode.Chapter{
+			{StartSeconds: 0, Title: "Intro", URL: "https://example.com/intro"},
+			{StartSeconds: 99, Title: "Deep Dive", ImageURL: "https://example.com/deep.png"},
+		},
+		Status:    episode.StatusPending,
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	w := &Worker{
+		Store:   st,
+		Storage: blob,
+		Engine: chaptersEngine{
+			mp3: mp3,
+			chapters: []episode.Chapter{
+				{StartSeconds: 0, Title: "Intro"},
+				{StartSeconds: 42.35, Title: "Deep Dive"},
+			},
+		},
+	}
+	if err := w.Process(ctx, ep.ID); err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Get(ctx, ep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.Chapters) != 2 || got.Chapters[1].StartSeconds != 42.35 ||
+		got.Chapters[0].URL != "https://example.com/intro" ||
+		got.Chapters[1].ImageURL != "https://example.com/deep.png" {
+		t.Fatalf("expected merged exact chapters preserving URL/ImageURL, got %+v", got.Chapters)
+	}
+
+	// Cancelled episode must NOT be retried by worker.claim.
+	cancelled := &episode.Episode{
+		ID:           "ep_cancelled",
+		Title:        "Cancelled",
+		ScriptText:   "Should never run.",
+		Status:       episode.StatusFailed,
+		ErrorMessage: episode.CancelledErrorPrefix + " cancelled by client",
+		CreatedAt:    time.Now().UTC(),
+	}
+	if err := st.Create(ctx, cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Process(ctx, cancelled.ID); err != nil {
+		t.Fatal(err)
+	}
+	gotCancelled, _ := st.Get(ctx, cancelled.ID)
+	if gotCancelled.Status != episode.StatusFailed || !episode.IsCancelledMessage(gotCancelled.ErrorMessage) {
+		t.Fatalf("cancelled episode should stay failed/cancelled, got %+v", gotCancelled)
+	}
+}
+
+type hookEngine struct {
+	fn func(ctx context.Context) (*tts.Result, error)
+}
+
+func (h hookEngine) Synthesize(ctx context.Context, _ string, _ string) (*tts.Result, error) {
+	return h.fn(ctx)
+}
+
+func TestWorkerFailAndPublishPreserveCancelAndPatchedMetadata(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "race.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	blob, err := storage.OpenLocal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Episode is cancelled + PATCHed while synthesis is running, then synthesis fails.
+	// Worker.fail must preserve both the cancelled ErrorMessage and PATCHed title.
+	ep1 := &episode.Episode{
+		ID:         "ep_fail_cancelled",
+		Title:      "Old Title",
+		ScriptText: "Hello",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := st.Create(ctx, ep1); err != nil {
+		t.Fatal(err)
+	}
+	w1 := &Worker{
+		Store:   st,
+		Storage: blob,
+		Engine: hookEngine{fn: func(ctx context.Context) (*tts.Result, error) {
+			_, err := st.MutateEpisode(ctx, ep1.ID, func(cur *episode.Episode) error {
+				cur.Title = "Patched Title"
+				cur.Status = episode.StatusFailed
+				cur.ErrorMessage = episode.CancelledErrorPrefix + " user cancelled"
+				return nil
+			})
+			if err != nil {
+				t.Errorf("concurrent cancel mutate: %v", err)
+			}
+			return nil, errors.New("kokoro aborted")
+		}},
+	}
+	if err := w1.Process(ctx, ep1.ID); err == nil {
+		t.Fatal("expected synthesis error")
+	}
+	got1, err := st.Get(ctx, ep1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got1.Title != "Patched Title" || got1.Status != episode.StatusFailed || !episode.IsCancelledMessage(got1.ErrorMessage) {
+		t.Fatalf("worker.fail overwrote cancel/PATCH state: %+v", got1)
+	}
+
+	// Case 2: Episode is cancelled while synthesis succeeds; worker must NOT resurrect it to READY.
+	mp3, err := os.ReadFile(findBeep(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ep2 := &episode.Episode{
+		ID:         "ep_pub_cancelled",
+		Title:      "To Cancel",
+		ScriptText: "Hello",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := st.Create(ctx, ep2); err != nil {
+		t.Fatal(err)
+	}
+	w2 := &Worker{
+		Store:   st,
+		Storage: blob,
+		Engine: hookEngine{fn: func(ctx context.Context) (*tts.Result, error) {
+			_, err := st.MutateEpisode(ctx, ep2.ID, func(cur *episode.Episode) error {
+				cur.Status = episode.StatusFailed
+				cur.ErrorMessage = episode.CancelledErrorPrefix + " aborted mid-flight"
+				return nil
+			})
+			if err != nil {
+				t.Errorf("concurrent cancel mutate: %v", err)
+			}
+			return &tts.Result{
+				Reader:      io.NopCloser(bytes.NewReader(mp3)),
+				ContentType: "audio/mpeg",
+				Extension:   "mp3",
+			}, nil
+		}},
+	}
+	if err := w2.Process(ctx, ep2.ID); err != nil {
+		t.Fatalf("expected clean skip on cancelled episode, got %v", err)
+	}
+	got2, err := st.Get(ctx, ep2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status != episode.StatusFailed || !episode.IsCancelledMessage(got2.ErrorMessage) {
+		t.Fatalf("worker.Process resurrected cancelled episode: %+v", got2)
 	}
 }

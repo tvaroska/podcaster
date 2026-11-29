@@ -41,18 +41,26 @@ var (
 
 	// emDashRegex matches em-dashes and en-dashes used as parenthetical clause pauses.
 	emDashRegex = regexp.MustCompile(`\s*[—–]\s*`)
+
+	// inlineChapterMarker matches publisher-authored chapter anchors such as
+	// "[CHAPTER: Intro]" or "[chapter: Deep Dive]" stripped prior to TTS synthesis.
+	inlineChapterMarker = regexp.MustCompile(`(?i)\[\s*CHAPTER\s*:\s*([^\]\n]+?)\s*\]`)
 )
 
 // Chunk is a preprocessed text segment ready for TTS synthesis along with
-// structural boundary metadata for inter-chunk silence injection.
+// structural boundary metadata for inter-chunk silence injection and chapter anchors.
 type Chunk struct {
 	Text           string
 	ParagraphBreak bool
+	ChapterTitle   string
 }
 
-// maxChunkRunes keeps each TTS synthesis chunk comfortably within Kokoro-82M's
-// ~510-phoneme context window while preserving natural sentence/paragraph breaks.
-const maxChunkRunes = 500
+// maxChunkRunes and maxChunkPhonemes keep each TTS synthesis chunk safely within
+// Kokoro-82M's 510-phoneme ONNX ceiling even after dense acronym/number expansion.
+const (
+	maxChunkRunes    = 500
+	maxChunkPhonemes = 460
+)
 
 // spellOutInitialisms lists uppercase acronyms containing vowels that must still
 // be spelled out letter-by-letter rather than pronounced as words by G2P.
@@ -136,6 +144,21 @@ var spellOutInitialisms = map[string]bool{
 	"EKS":   true,
 	"AKS":   true,
 	"GKE":   true,
+	"KV":    true,
+	"MOE":   true,
+	"LLM":   true,
+	"RLHF":  true,
+	"RLAIF": true,
+	"DPO":   true,
+	"GRPO":  true,
+	"GGUF":  true,
+	"AWQ":   true,
+	"GPTQ":  true,
+	"ASML":  true,
+	"TSMC":  true,
+	"SRAM":  true,
+	"HBM":   true,
+	"RDMA":  true,
 }
 
 // pronounceableAcronyms lists all-caps words that should be pronounced as words, never spelled out.
@@ -156,8 +179,6 @@ var pronounceableAcronyms = map[string]bool{
 	"YAML":   true,
 	"TOML":   true,
 	"SIMD":   true,
-	"CUDA":   true,
-	"ONNX":   true,
 	"CORS":   true,
 	"WASM":   true,
 	"GRPC":   false,
@@ -252,24 +273,83 @@ func Preprocess(text string) []string {
 }
 
 // PreprocessWithBreaks performs full text normalization and returns chunks annotated
-// with paragraph/section break boundaries for silence injection.
+// with paragraph/section break boundaries and optional inline chapter markers.
 func PreprocessWithBreaks(text string) []Chunk {
+	return PreprocessWithOptions(text, PreprocessOptions{})
+}
+
+type chapterSegment struct {
+	title string
+	body  string
+}
+
+func splitChapterSegments(text string) []chapterSegment {
+	matches := inlineChapterMarker.FindAllStringSubmatchIndex(text, -1)
+	if len(matches) == 0 {
+		return []chapterSegment{{body: text}}
+	}
+	var segs []chapterSegment
+	pos := 0
+	var curTitle string
+	for _, m := range matches {
+		before := text[pos:m[0]]
+		if strings.TrimSpace(before) != "" {
+			segs = append(segs, chapterSegment{title: curTitle, body: before})
+			curTitle = ""
+		}
+		curTitle = strings.TrimSpace(text[m[2]:m[3]])
+		pos = m[1]
+	}
+	if rest := text[pos:]; strings.TrimSpace(rest) != "" {
+		segs = append(segs, chapterSegment{title: curTitle, body: rest})
+	}
+	return segs
+}
+
+// PreprocessWithOptions runs full normalization with an optional custom phonetics
+// overlay, preserving inline [CHAPTER: <Title>] markers as chunk boundaries.
+func PreprocessWithOptions(text string, opts PreprocessOptions) []Chunk {
+	overlayRules, _ := compilePhoneticEntries(opts.Overlay)
 	text = ssmlTag.ReplaceAllString(text, " ")
 	text = html.UnescapeString(text)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
+
+	segments := splitChapterSegments(text)
+	var all []Chunk
+	for _, seg := range segments {
+		body := normalizeSegmentText(seg.body, overlayRules)
+		if body == "" {
+			continue
+		}
+		segChunks := chunkParagraphsWithBreaks(body, maxChunkRunes)
+		if len(segChunks) == 0 {
+			continue
+		}
+		if seg.title != "" {
+			segChunks[0].ChapterTitle = seg.title
+			if len(all) > 0 {
+				all[len(all)-1].ParagraphBreak = true
+			}
+		}
+		all = append(all, segChunks...)
+	}
+	if len(all) == 0 {
+		return nil
+	}
+	return all
+}
+
+func normalizeSegmentText(text string, overlayRules []phoneticRule) string {
 	text = cleanMarkdown(text)
 	text = normalizeStructuralHeaders(text)
 	text = normalizeMidSentenceAbbreviations(text)
-	text = applyPhoneticOverrides(text)
+	text = normalizeAmpersands(text)
+	text = applyPhoneticOverrides(text, overlayRules)
 	text = normalizeInitialisms(text)
 	text = multiSpace.ReplaceAllString(text, " ")
 	text = multiNL.ReplaceAllString(text, "\n\n")
-	text = strings.TrimSpace(text)
-	if text == "" {
-		return nil
-	}
-	return chunkParagraphsWithBreaks(text, maxChunkRunes)
+	return strings.TrimSpace(text)
 }
 
 func cleanMarkdown(text string) string {
@@ -353,7 +433,10 @@ func normalizeMidSentenceAbbreviations(text string) string {
 	return text
 }
 
-func applyPhoneticOverrides(text string) string {
+func applyPhoneticOverrides(text string, overlayRules []phoneticRule) string {
+	for _, rule := range overlayRules {
+		text = rule.re.ReplaceAllString(text, rule.repl)
+	}
 	text = changERegex.ReplaceAllStringFunc(text, func(m string) string {
 		sub := changERegex.FindStringSubmatch(m)
 		if len(sub) >= 2 && sub[1] != "" {
@@ -361,6 +444,10 @@ func applyPhoneticOverrides(text string) string {
 		}
 		return "Chahng-uh"
 	})
+	for _, rule := range mlTechPhoneticOverrides {
+		text = rule.re.ReplaceAllString(text, rule.repl)
+	}
+	text = camelCaseAISuffixRule.ReplaceAllString(text, "$1 A I")
 	for _, rule := range phoneticOverrides {
 		text = rule.re.ReplaceAllString(text, rule.repl)
 	}
@@ -381,7 +468,14 @@ func normalizeInitialisms(text string) string {
 		if spellOutInitialisms[base] || isConsonantInitialism(base) {
 			letters := strings.Join(strings.Split(base, ""), " ")
 			if plural != "" {
-				return letters + " s"
+				// Vowel-ending initialisms (APIs, GPUs, SLAs, MoEs) need "'s" so espeak-ng
+				// speaks the letter name + /z/ instead of English words ("is", "us", "as").
+				switch base[len(base)-1] {
+				case 'A', 'E', 'I', 'O', 'U':
+					return letters + "'s"
+				default:
+					return letters + "s"
+				}
 			}
 			return letters
 		}
@@ -422,6 +516,63 @@ func chunkParagraphsWithBreaks(text string, maxRunes int) []Chunk {
 	return coalesceChunksWithBreaks(raw, maxRunes)
 }
 
+func phonemeBudget(maxRunes int) int {
+	if maxRunes > 0 && maxRunes < maxChunkPhonemes {
+		return maxRunes
+	}
+	return maxChunkPhonemes
+}
+
+// estimatePhonemes conservatively upper-bounds Kokoro-82M / espeak-ng phoneme tokens
+// so dense acronym- and digit-heavy chunks split safely below the 510-phoneme ceiling.
+func estimatePhonemes(s string) int {
+	total := 0
+	runes := []rune(s)
+	n := len(runes)
+	for i := 0; i < n; {
+		r := runes[i]
+		if unicode.IsDigit(r) {
+			// Multi-digit English numbers ("777", "1,234,567") average ~7-9 espeak-ng phonemes/digit.
+			total += 8
+			i++
+			continue
+		}
+		if unicode.IsLetter(r) {
+			start := i
+			for i < n && unicode.IsLetter(runes[i]) {
+				i++
+			}
+			wordLen := i - start
+			if wordLen == 1 && unicode.IsUpper(runes[start]) {
+				switch runes[start] {
+				case 'W':
+					total += 6
+				case 'H', 'Q', 'X', 'Y', 'Z':
+					total += 3
+				default:
+					total += 2
+				}
+			} else {
+				total += wordLen
+			}
+			continue
+		}
+		switch r {
+		case '%', '$', '€', '£', '¥', '°', '=', '+', '@', '#', '/', '×', '÷', '~':
+			// Spoken symbols expand to full words ("percent", "dollars", "degrees", "equals").
+			total += 6
+		default:
+			total++
+		}
+		i++
+	}
+	return total
+}
+
+func fitsChunkBudget(s string, maxRunes int) bool {
+	return utf8.RuneCountInString(s) <= maxRunes && estimatePhonemes(s) <= phonemeBudget(maxRunes)
+}
+
 func coalesceChunksWithBreaks(chunks []Chunk, maxRunes int) []Chunk {
 	if len(chunks) <= 1 {
 		return chunks
@@ -433,15 +584,20 @@ func coalesceChunksWithBreaks(chunks []Chunk, maxRunes int) []Chunk {
 		if c.Text == "" {
 			continue
 		}
-		n := utf8.RuneCountInString(c.Text)
 		if cur.Text == "" {
 			cur = c
 			continue
 		}
+		if c.ChapterTitle != "" {
+			cur.ParagraphBreak = true
+			out = append(out, cur)
+			cur = c
+			continue
+		}
 		withPeriod := ensureSentenceEnd(cur.Text)
-		withPeriodRunes := utf8.RuneCountInString(withPeriod)
-		if withPeriodRunes+1+n <= maxRunes {
-			cur.Text = withPeriod + " " + c.Text
+		candidate := withPeriod + " " + c.Text
+		if fitsChunkBudget(candidate, maxRunes) {
+			cur.Text = candidate
 			cur.ParagraphBreak = c.ParagraphBreak
 		} else {
 			out = append(out, cur)
@@ -467,46 +623,38 @@ func ensureSentenceEnd(s string) string {
 }
 
 func chunk(text string, maxRunes int) []string {
-	if utf8.RuneCountInString(text) <= maxRunes {
+	if fitsChunkBudget(text, maxRunes) {
 		return []string{text}
 	}
 	var out []string
 	var buf strings.Builder
-	runes := 0
 	flush := func() {
 		s := strings.TrimSpace(buf.String())
 		if s != "" {
 			out = append(out, s)
 		}
 		buf.Reset()
-		runes = 0
 	}
-	for _, sentence := range splitSentences(text) {
-		n := utf8.RuneCountInString(sentence)
-		if runes > 0 && runes+1+n > maxRunes {
-			flush()
-		}
-		if n > maxRunes {
-			for _, part := range splitClausesOrHard(sentence, maxRunes) {
-				partLen := utf8.RuneCountInString(part)
-				if runes > 0 && runes+1+partLen > maxRunes {
-					flush()
-				}
-				if buf.Len() > 0 {
-					buf.WriteByte(' ')
-					runes++
-				}
-				buf.WriteString(part)
-				runes += partLen
+	appendPiece := func(piece string) {
+		if buf.Len() > 0 {
+			candidate := buf.String() + " " + piece
+			if !fitsChunkBudget(candidate, maxRunes) {
+				flush()
 			}
-			continue
 		}
 		if buf.Len() > 0 {
 			buf.WriteByte(' ')
-			runes++
 		}
-		buf.WriteString(sentence)
-		runes += n
+		buf.WriteString(piece)
+	}
+	for _, sentence := range splitSentences(text) {
+		if !fitsChunkBudget(sentence, maxRunes) {
+			for _, part := range splitClausesOrHard(sentence, maxRunes) {
+				appendPiece(part)
+			}
+			continue
+		}
+		appendPiece(sentence)
 	}
 	flush()
 	return out
@@ -577,7 +725,7 @@ func isSentenceEnd(r rune) bool {
 // splitClausesOrHard splits an oversized sentence at natural clause delimiters
 // ("; ", " — ", ": ", ", ") or word boundaries before falling back to splitHard.
 func splitClausesOrHard(s string, maxRunes int) []string {
-	if utf8.RuneCountInString(s) <= maxRunes {
+	if fitsChunkBudget(s, maxRunes) {
 		return []string{s}
 	}
 	for _, sep := range []string{"; ", " — ", ": ", ", ", " "} {
@@ -596,7 +744,7 @@ func splitClausesOrHard(s string, maxRunes int) []string {
 			if piece == "" {
 				continue
 			}
-			if utf8.RuneCountInString(piece) > maxRunes {
+			if !fitsChunkBudget(piece, maxRunes) {
 				if cur != "" {
 					out = append(out, cur)
 					cur = ""
@@ -610,7 +758,7 @@ func splitClausesOrHard(s string, maxRunes int) []string {
 			}
 			if cur == "" {
 				cur = piece
-			} else if utf8.RuneCountInString(cur)+1+utf8.RuneCountInString(piece) <= maxRunes {
+			} else if fitsChunkBudget(cur+" "+piece, maxRunes) {
 				cur += " " + piece
 			} else {
 				out = append(out, cur)
@@ -631,12 +779,15 @@ func splitHard(s string, maxRunes int) []string {
 	rs := []rune(s)
 	var out []string
 	for len(rs) > 0 {
-		n := maxRunes
-		if n > len(rs) {
-			n = len(rs)
+		limit := maxRunes
+		if limit > len(rs) {
+			limit = len(rs)
 		}
-		out = append(out, string(rs[:n]))
-		rs = rs[n:]
+		for limit > 1 && !fitsChunkBudget(string(rs[:limit]), maxRunes) {
+			limit--
+		}
+		out = append(out, string(rs[:limit]))
+		rs = rs[limit:]
 	}
 	return out
 }

@@ -64,6 +64,7 @@ type Config struct {
 	PiperModel        string
 	PiperConfig       string
 	FFmpegBin         string
+	TTSPhoneticsFile  string
 	DefaultVoice      string
 	VoiceAllow        []string
 
@@ -121,6 +122,7 @@ func FromEnv() (*Config, error) {
 		PiperModel:         os.Getenv("PIPER_MODEL"),
 		PiperConfig:        os.Getenv("PIPER_CONFIG"),
 		FFmpegBin:          env("FFMPEG_BIN", "ffmpeg"),
+		TTSPhoneticsFile:   strings.TrimSpace(os.Getenv("TTS_PHONETICS_FILE")),
 		DefaultVoice:       env("DEFAULT_VOICE", DefaultVoice),
 		PodcastTitle:       env("PODCAST_TITLE", "Private Agent Briefing"),
 		PodcastDescription: env("PODCAST_DESCRIPTION", "Automated private briefings synthesized from agent updates."),

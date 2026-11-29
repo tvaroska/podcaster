@@ -491,3 +491,102 @@ func TestKokoroVoiceBlending(t *testing.T) {
 		t.Fatalf("ResolveVoiceWeights colon syntax failed: %+v (%v)", colonWeights, err)
 	}
 }
+
+func TestKokoroEngineResolvesSampleAccurateInlineChapters(t *testing.T) {
+	dir := t.TempDir()
+	modelDir := filepath.Join(dir, "kokoro-multi-lang-v1_0")
+	if err := os.MkdirAll(filepath.Join(modelDir, "espeak-ng-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pre-build 3 valid 24kHz PCM16 mono WAV fixtures with non-zero speech tone
+	// so PolishChunkWAV trims zero speech samples and appends exact trailing silence:
+	// chunk 0: 1.00s speech + 0.70s ParagraphSilenceDuration = 1.70s
+	// chunk 1: 2.00s speech + 0.70s ParagraphSilenceDuration = 2.70s (cumulative 4.40s)
+	// chunk 2: 0.50s speech + 0.25s TailSilenceDuration      = 0.75s
+	writeToneWAV := func(path string, seconds float64) {
+		const rate = 24000
+		n := int(seconds * rate)
+		samples := make([]int16, n)
+		for i := range samples {
+			if i%2 == 0 {
+				samples[i] = 4000
+			} else {
+				samples[i] = -4000
+			}
+		}
+		if err := os.WriteFile(path, encodePCM16MonoWAV(rate, samples), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	w0 := filepath.Join(dir, "fixture-0.wav")
+	w1 := filepath.Join(dir, "fixture-1.wav")
+	w2 := filepath.Join(dir, "fixture-2.wav")
+	writeToneWAV(w0, 1.0)
+	writeToneWAV(w1, 2.0)
+	writeToneWAV(w2, 0.5)
+
+	argsLog := filepath.Join(dir, "args.log")
+	kokoroBin := filepath.Join(dir, "fake-kokoro-chapters")
+	writeExecutable(t, kokoroBin, `#!/bin/sh
+set -e
+out=""
+for arg in "$@"; do
+  case "$arg" in
+    --output-filename=*) out="${arg#--output-filename=}" ;;
+  esac
+done
+echo "$@" >> "`+argsLog+`"
+case "$out" in
+  *part-0000.wav) cp "`+w0+`" "$out" ;;
+  *part-0001.wav) cp "`+w1+`" "$out" ;;
+  *part-0002.wav) cp "`+w2+`" "$out" ;;
+  *) exit 1 ;;
+esac
+`)
+
+	ffmpegBin := filepath.Join(dir, "fake-ffmpeg-chapters")
+	writeExecutable(t, ffmpegBin, `#!/bin/sh
+for last; do true; done
+printf "ID3chaptermp3" > "$last"
+`)
+
+	eng := &KokoroEngine{
+		Bin:          kokoroBin,
+		ModelDir:     modelDir,
+		Speed:        1.0,
+		Threads:      2,
+		Concurrency:  2,
+		FFmpegBin:    ffmpegBin,
+		DefaultVoice: DefaultKokoroVoice,
+	}
+
+	script := "[CHAPTER: Intro]\nOpening remarks.\n\n[CHAPTER: Silicon & NVLink]\nNVIDIA NVLink details.\n\n[CHAPTER: Closing]\nWrap up."
+	res, err := eng.Synthesize(context.Background(), script, "af_heart")
+	if err != nil {
+		t.Fatalf("Synthesize failed: %v", err)
+	}
+	defer res.Close()
+
+	if len(res.Chapters) != 3 {
+		t.Fatalf("expected 3 resolved chapters, got %+v", res.Chapters)
+	}
+	wantTitles := []string{"Intro", "Silicon & NVLink", "Closing"}
+	wantStarts := []float64{0.0, 1.7, 4.4}
+	for i := range wantTitles {
+		if res.Chapters[i].Title != wantTitles[i] {
+			t.Errorf("chapter[%d].Title = %q, want %q", i, res.Chapters[i].Title, wantTitles[i])
+		}
+		if math.Abs(res.Chapters[i].StartSeconds-wantStarts[i]) > 0.01 {
+			t.Errorf("chapter[%d].StartSeconds = %.3f, want %.3f", i, res.Chapters[i].StartSeconds, wantStarts[i])
+		}
+	}
+
+	logged, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(logged), "[CHAPTER") {
+		t.Fatalf("chapter marker leaked to sherpa-onnx args:\n%s", string(logged))
+	}
+}

@@ -20,6 +20,7 @@ type Store interface {
 	Get(ctx context.Context, id string) (*episode.Episode, error)
 	List(ctx context.Context, f episode.ListFilter) ([]*episode.Episode, error)
 	Update(ctx context.Context, ep *episode.Episode) error
+	MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error)
 	CompareAndSwapStatus(ctx context.Context, id string, from, to episode.Status) (*episode.Episode, error)
 	Delete(ctx context.Context, id string) error
 

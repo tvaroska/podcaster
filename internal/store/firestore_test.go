@@ -2,7 +2,11 @@ package store
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -124,5 +128,49 @@ func TestFirestorePodcastDocConversion(t *testing.T) {
 	var fs Firestore
 	if _, err := fs.GetPodcastBySubmitKey(context.Background(), "   "); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on blank submit key, got %v", err)
+	}
+}
+
+func TestFirestoreIndexesMatchQueries(t *testing.T) {
+	raw, err := os.ReadFile(filepath.Join("..", "..", "deploy", "firestore.indexes.json"))
+	if err != nil {
+		t.Fatalf("read deploy/firestore.indexes.json: %v", err)
+	}
+	var doc struct {
+		Indexes []struct {
+			CollectionGroup string `json:"collectionGroup"`
+			QueryScope      string `json:"queryScope"`
+			Fields          []struct {
+				FieldPath string `json:"fieldPath"`
+				Order     string `json:"order"`
+			} `json:"fields"`
+		} `json:"indexes"`
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("parse firestore.indexes.json: %v", err)
+	}
+
+	got := map[string]bool{}
+	for _, idx := range doc.Indexes {
+		var parts []string
+		for _, f := range idx.Fields {
+			parts = append(parts, f.FieldPath+":"+f.Order)
+		}
+		key := idx.CollectionGroup + "|" + idx.QueryScope + "|" + strings.Join(parts, ",")
+		got[key] = true
+	}
+
+	required := []string{
+		// List(Status) + Startup Reconcile
+		"episodes|COLLECTION|status:ASCENDING,created_at:DESCENDING",
+		// List(PodcastID / OnlyDefault)
+		"episodes|COLLECTION|podcast_id:ASCENDING,created_at:DESCENDING",
+		// List(PodcastID / OnlyDefault + Status) — RSS feeds
+		"episodes|COLLECTION|podcast_id:ASCENDING,status:ASCENDING,created_at:DESCENDING",
+	}
+	for _, want := range required {
+		if !got[want] {
+			t.Fatalf("deploy/firestore.indexes.json missing required composite index %q (have %v)", want, got)
+		}
 	}
 }

@@ -145,42 +145,99 @@ func (a *App) UpdateEpisode(ctx context.Context, id string, in episode.UpdateInp
 	if err := episode.ValidateUpdate(in, limits); err != nil {
 		return nil, err
 	}
-	ep, err := a.Store.Get(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if in.Title != nil {
-		ep.Title = *in.Title
-	}
-	if in.Description != nil {
-		ep.Description = *in.Description
-	}
-	if in.Category != nil {
-		ep.Category = *in.Category
-	}
-	if in.ImageURL != nil {
-		imageURL := *in.ImageURL
-		if cover.IsInlineDataURI(imageURL) {
-			data, ct, err := cover.DecodeInlineDataURI(imageURL)
-			if err != nil {
-				return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
-			}
-			if a.Storage != nil {
-				if err := a.Storage.Put(ctx, cover.EpisodeCoverKey(ep.ID), bytes.NewReader(data), int64(len(data)), ct); err != nil {
-					return nil, fmt.Errorf("store episode cover: %w", err)
-				}
-			}
-			imageURL = a.baseURL() + ep.CoverPath()
+	var inlineImageData []byte
+	var inlineImageCT string
+	if in.ImageURL != nil && cover.IsInlineDataURI(*in.ImageURL) {
+		data, ct, err := cover.DecodeInlineDataURI(*in.ImageURL)
+		if err != nil {
+			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
 		}
-		ep.ImageURL = imageURL
+		inlineImageData = data
+		inlineImageCT = ct
 	}
-	if in.Chapters != nil {
-		ep.Chapters = *in.Chapters
+	if len(inlineImageData) > 0 {
+		// Verify existence before writing cover bytes to storage.
+		if _, err := a.Store.Get(ctx, id); err != nil {
+			return nil, err
+		}
+		if a.Storage != nil {
+			if err := a.Storage.Put(ctx, cover.EpisodeCoverKey(id), bytes.NewReader(inlineImageData), int64(len(inlineImageData)), inlineImageCT); err != nil {
+				return nil, fmt.Errorf("store episode cover: %w", err)
+			}
+		}
 	}
-	if err := a.Store.Update(ctx, ep); err != nil {
+
+	ep, err := a.Store.MutateEpisode(ctx, id, func(ep *episode.Episode) error {
+		if in.Title != nil {
+			ep.Title = *in.Title
+		}
+		if in.Description != nil {
+			ep.Description = *in.Description
+		}
+		if in.Category != nil {
+			ep.Category = *in.Category
+		}
+		if in.ImageURL != nil {
+			if len(inlineImageData) > 0 {
+				ep.ImageURL = a.baseURL() + ep.CoverPath()
+			} else {
+				ep.ImageURL = *in.ImageURL
+			}
+		}
+		if in.Chapters != nil {
+			ep.Chapters = *in.Chapters
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, store.ErrNotFound
+		}
 		return nil, fmt.Errorf("update episode: %w", err)
 	}
 	a.logger().Info("episode updated", "episode_id", ep.ID)
+	return ep, nil
+}
+
+// CancelEpisode atomically cancels a queued or in-flight episode synthesis job.
+// Already-ready episodes return store.ErrConflict; already-cancelled episodes are idempotent.
+func (a *App) CancelEpisode(ctx context.Context, id, reason string) (*episode.Episode, error) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return nil, &episode.ValidationError{Field: "episode_id", Message: "episode_id is required"}
+	}
+	reason = strings.TrimSpace(reason)
+	if reason == "" {
+		reason = "cancelled by client"
+	}
+	errMsg := episode.CancelledErrorPrefix + " " + reason
+
+	didCancel := false
+	ep, err := a.Store.MutateEpisode(ctx, id, func(ep *episode.Episode) error {
+		didCancel = false
+		switch ep.Status {
+		case episode.StatusReady:
+			return store.ErrConflict
+		case episode.StatusFailed:
+			if episode.IsCancelledMessage(ep.ErrorMessage) {
+				return nil
+			}
+			return store.ErrConflict
+		case episode.StatusPending, episode.StatusProcessing:
+			ep.Status = episode.StatusFailed
+			ep.ErrorMessage = errMsg
+			didCancel = true
+			return nil
+		default:
+			return store.ErrConflict
+		}
+	})
+	if err != nil {
+		return ep, err
+	}
+	if didCancel {
+		a.logger().Info("episode cancelled", "episode_id", ep.ID, "reason", reason)
+	}
 	return ep, nil
 }
 
@@ -567,6 +624,10 @@ func openStorage(ctx context.Context, cfg *config.Config) (storage.Storage, erro
 }
 
 func openEngine(cfg *config.Config) (tts.Engine, error) {
+	phonetics, err := tts.LoadPhoneticsFile(cfg.TTSPhoneticsFile)
+	if err != nil {
+		return nil, err
+	}
 	switch cfg.TTSEngine {
 	case config.EngineMock:
 		return &tts.MockEngine{}, nil
@@ -585,6 +646,7 @@ func openEngine(cfg *config.Config) (tts.Engine, error) {
 			Concurrency:  cfg.KokoroConcurrency,
 			FFmpegBin:    cfg.FFmpegBin,
 			DefaultVoice: cfg.DefaultVoice,
+			Phonetics:    phonetics,
 		}, nil
 	case config.EnginePiper:
 		return &tts.PiperEngine{
@@ -593,6 +655,7 @@ func openEngine(cfg *config.Config) (tts.Engine, error) {
 			Config:       cfg.PiperConfig,
 			FFmpegBin:    cfg.FFmpegBin,
 			DefaultVoice: cfg.DefaultVoice,
+			Phonetics:    phonetics,
 		}, nil
 	default:
 		return nil, fmt.Errorf("unknown tts engine %q", cfg.TTSEngine)

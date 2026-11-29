@@ -1,6 +1,8 @@
 package tts
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -11,10 +13,10 @@ func TestPreprocessStripsSSML(t *testing.T) {
 	if len(chunks) != 1 {
 		t.Fatalf("chunks: %v", chunks)
 	}
-	if strings.Contains(chunks[0], "<") {
-		t.Fatalf("ssml leaked: %q", chunks[0])
+	if strings.Contains(chunks[0], "<") || strings.Contains(chunks[0], "&") {
+		t.Fatalf("ssml or raw ampersand leaked: %q", chunks[0])
 	}
-	if !strings.Contains(chunks[0], "Hello") || !strings.Contains(chunks[0], "world & friends.") {
+	if !strings.Contains(chunks[0], "Hello") || !strings.Contains(chunks[0], "world and friends.") {
 		t.Fatalf("lost text: %q", chunks[0])
 	}
 }
@@ -147,5 +149,192 @@ func TestPreprocessExpandsMidSentenceAbbreviationsAndEmDashes(t *testing.T) {
 	withoutFinalPeriod := strings.TrimSuffix(got, ".")
 	if strings.Contains(withoutFinalPeriod, ".") {
 		t.Fatalf("expected no mid-sentence periods that could split sherpa-onnx, got: %q", got)
+	}
+}
+
+func TestPreprocessMLTechPhoneticsTable(t *testing.T) {
+	cases := []struct {
+		name  string
+		input string
+		want  []string
+		avoid []string
+	}{
+		{
+			name:  "AI labs and frontier model families",
+			input: "OpenAI, xAI, GenAI, DeepSeek, DeepMind, Qwen, Nemotron, Mixtral, NotebookLM, CrewAI, MistralAI, TogetherAI, ScaleAI, and AssemblyAI shipped updates.",
+			want: []string{
+				"Open A I", "X A I", "Gen A I", "Deep Seek", "Deep Mind",
+				"Kwen", "Nemo-tron", "Mix-trahl", "Notebook L M",
+				"Crew A I", "Mistral A I", "Together A I", "Scale A I", "Assembly A I",
+			},
+		},
+		{
+			name:  "architecture fine-tuning and quantization",
+			input: "LoRA, QLoRA, DoRA, RoPE, MoE, SwiGLU, KV cache, RLHF, RLAIF, DPO, GRPO, FP16, FP8, FP4, BF16, NVFP4, MXFP8, INT8, INT4, GGUF, AWQ, and GPTQ.",
+			want: []string{
+				"Laura", "Q Laura", "Dora", "rope", "M O E", "Swig-loo", "K V cache",
+				"R L H F", "R L A I F", "D P O", "G R P O",
+				"F P sixteen", "F P eight", "F P four", "B F sixteen",
+				"N V F P four", "M X F P eight", "int eight", "int four",
+				"G G U F", "A W Q", "G P T Q",
+			},
+		},
+		{
+			name:  "inference runtimes frameworks and data systems",
+			input: "vLLM, SGLang, TensorRT, LlamaIndex, LangChain, LangGraph, Pydantic, PyTorch, PyMC, NumPy, SciPy, FastAPI, GraphQL, PostgreSQL, SQLite, pgvector, DuckDB, and ClickHouse.",
+			want: []string{
+				"V L L M", "S G Lang", "Tensor R T", "Llama Index", "Lang Chain", "Lang Graph",
+				"Pie-dantic", "Pie-torch", "Pie M C", "Num-pie", "Sigh-pie", "Fast A P I",
+				"Graph Q L", "Postgres Q L", "S Q Lite", "P G vector", "Duck D B", "Click House",
+			},
+		},
+		{
+			name:  "silicon cloud publishing and systems",
+			input: "NVIDIA, Nvidia, N V I D I A, NVLink, nvLink, NVSwitch, NVMe, NVRAM, NVL72, ASML, TSMC, SRAM, HBM, RDMA, CUDA, ONNX, arXiv, a16z, Substack, GitHub, GitOps, FinOps, DevOps, MLOps, OAuth, gRPC, mTLS, k8s, and k3s.",
+			want: []string{
+				"Envidia, Envidia, Envidia",
+				"N V Link, N V Link",
+				"N V Switch", "N V M E", "N V RAM", "N V L 72",
+				"A S M L", "T S M C", "S R A M", "H B M", "R D M A",
+				"Cooda", "Onyx", "archive", "A sixteen Z", "Sub-stack",
+				"Git Hub", "Git Ops", "Fin Ops", "Dev Ops", "M L Ops",
+				"Oh Auth", "G R P C", "M T L S", "Kubernetes", "K three S",
+			},
+			avoid: []string{"NVIDIA", "NVLink", "N V I D I A"},
+		},
+		{
+			name:  "ampersands and show brand pairs",
+			input: "Daily Tech & AI Briefing covers R&D, Q&A, M&A, and chips & power.",
+			want:  []string{"Daily Tech and A I Briefing", "R and D", "Q and A", "M and A", "chips and power"},
+			avoid: []string{"&"},
+		},
+		{
+			name:  "plurals possessives and boundary safety",
+			input: "LLMs on GPUs with APIs, SLAs, MoEs, and LoRAs beat OpenAI's, NVIDIA's, and N V I D I A's benchmarks across NVLinks and NVLink's fabric, while flora and explore stay intact; see https://openai.com/nvidia?a=1&b=2.",
+			want: []string{
+				"L L Ms", "G P U's", "A P I's", "S L A's", "M O E's", "Lauras", "Open A I's", "Envidia's",
+				"N V Links", "N V Link's", "flora", "explore",
+			},
+			avoid: []string{"https://", "a=1", "G P Us", "A P Is", "S L As", "M O Es"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := Preprocess(tc.input)
+			if len(chunks) == 0 {
+				t.Fatalf("expected non-empty chunks for %q", tc.input)
+			}
+			got := strings.Join(chunks, " ")
+			for _, w := range tc.want {
+				if !strings.Contains(got, w) {
+					t.Errorf("missing %q in %q", w, got)
+				}
+			}
+			for _, bad := range tc.avoid {
+				if strings.Contains(got, bad) {
+					t.Errorf("unexpected %q in %q", bad, got)
+				}
+			}
+		})
+	}
+}
+
+func TestPreprocessEnforcesPhonemeBudgetAfterExpansion(t *testing.T) {
+	// Input is ~280 runes before expansion, packed with acronyms/numbers whose
+	// expanded spelling and IPA phoneme count would exceed Kokoro's 510-phoneme cap.
+	dense := strings.Repeat("NVIDIA NVFP4 MXFP8 NVL72 vLLM GPUs LLMs WWWR ", 14) + "done."
+	chunks := Preprocess(dense)
+	if len(chunks) < 2 {
+		t.Fatalf("expected dense acronym input to split across >=2 chunks, got %d (%q)", len(chunks), strings.Join(chunks, "|"))
+	}
+	for i, c := range chunks {
+		if n := utf8.RuneCountInString(c); n > maxChunkRunes {
+			t.Fatalf("chunk %d rune count %d > %d", i, n, maxChunkRunes)
+		}
+		if p := estimatePhonemes(c); p > maxChunkPhonemes {
+			t.Fatalf("chunk %d estimated phonemes %d > %d: %q", i, p, maxChunkPhonemes, c)
+		}
+	}
+
+	// Digit- and symbol-dense financial/telemetry text must also split cleanly below 510 phonemes.
+	numeric := strings.Repeat("Revenue hit $1,234,567 (+77.7%) at 98.6° across 777 nodes. ", 4)
+	numChunks := Preprocess(numeric)
+	if len(numChunks) < 2 {
+		t.Fatalf("expected digit/symbol-dense text to split across >=2 chunks, got %d (%q)", len(numChunks), strings.Join(numChunks, "|"))
+	}
+	for i, c := range numChunks {
+		if p := estimatePhonemes(c); p > maxChunkPhonemes {
+			t.Fatalf("numeric chunk %d estimated phonemes %d > %d: %q", i, p, maxChunkPhonemes, c)
+		}
+	}
+}
+
+func TestPreprocessExternalPhoneticsOverlay(t *testing.T) {
+	dir := t.TempDir()
+	flatPath := filepath.Join(dir, "phonetics.json")
+	if err := os.WriteFile(flatPath, []byte(`{"MyCustomChip": "My Custom Chip", "NVIDIA": "Custom Envidia", "C++": "C plus plus", "C#": "C sharp", ".NET": "dot net"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := LoadPhoneticsFile(flatPath)
+	if err != nil {
+		t.Fatalf("LoadPhoneticsFile flat: %v", err)
+	}
+	chunks := PreprocessWithOptions("MyCustomChip competes with NVIDIA in C++, C#, and .NET.", PreprocessOptions{Overlay: entries})
+	if len(chunks) != 1 {
+		t.Fatalf("expected 1 chunk, got %v", chunks)
+	}
+	for _, want := range []string{"My Custom Chip", "Custom Envidia", "C plus plus", "C sharp", "dot net"} {
+		if !strings.Contains(chunks[0].Text, want) {
+			t.Fatalf("overlay missing %q in %q", want, chunks[0].Text)
+		}
+	}
+
+	// Structured overrides JSON with explicit regex + error on invalid regex.
+	structPath := filepath.Join(dir, "structured.json")
+	if err := os.WriteFile(structPath, []byte(`{"overrides":[{"pattern":"(?i)\\bfoo(\\d+)\\b","replacement":"Foo $1","regex":true}]}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	sEntries, err := LoadPhoneticsFile(structPath)
+	if err != nil {
+		t.Fatalf("LoadPhoneticsFile structured: %v", err)
+	}
+	sChunks := PreprocessWithOptions("Testing Foo42 today.", PreprocessOptions{Overlay: sEntries})
+	if len(sChunks) != 1 || !strings.Contains(sChunks[0].Text, "Foo 42") {
+		t.Fatalf("structured regex overlay failed: %+v", sChunks)
+	}
+
+	if _, err := ParsePhoneticsJSON([]byte(`{"overrides":[{"pattern":"[unclosed","replacement":"x","regex":true}]}`)); err == nil {
+		t.Fatal("expected error for invalid overlay regex")
+	}
+}
+
+func TestPreprocessInlineChapterMarkersSplitAndPreserveTitles(t *testing.T) {
+	script := `[CHAPTER: Intro & NVIDIA Overview]
+Welcome to the daily tech briefing.
+
+[CHAPTER: Deep Dive on vLLM]
+Today we examine vLLM throughput and NVLink scaling.
+`
+	chunks := PreprocessWithBreaks(script)
+	if len(chunks) != 2 {
+		t.Fatalf("expected 2 chapter-bounded chunks, got %d: %+v", len(chunks), chunks)
+	}
+	if chunks[0].ChapterTitle != "Intro & NVIDIA Overview" {
+		t.Fatalf("chapter 0 title = %q", chunks[0].ChapterTitle)
+	}
+	if !chunks[0].ParagraphBreak {
+		t.Fatal("expected ParagraphBreak=true before next chapter")
+	}
+	if chunks[1].ChapterTitle != "Deep Dive on vLLM" {
+		t.Fatalf("chapter 1 title = %q", chunks[1].ChapterTitle)
+	}
+	for i, c := range chunks {
+		if strings.Contains(c.Text, "CHAPTER") || strings.Contains(c.Text, "[") {
+			t.Fatalf("chunk %d leaked chapter marker: %q", i, c.Text)
+		}
+	}
+	if !strings.Contains(chunks[1].Text, "V L L M") || !strings.Contains(chunks[1].Text, "N V Link") {
+		t.Fatalf("expected phonetics applied to spoken body: %q", chunks[1].Text)
 	}
 }

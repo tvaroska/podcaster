@@ -234,12 +234,12 @@ Content-Type: application/json
 | Field | Required | Notes |
 | --- | --- | --- |
 | `title` | yes | 1–200 characters (override with `MAX_TITLE_LENGTH`) |
-| `content` | yes | 10–100 000 characters (`MIN_CONTENT_LENGTH`, `MAX_CONTENT_LENGTH`), valid UTF-8. Spoken script; SSML tags and Markdown formatting (headings, bold/italic, code fences, links, raw URLs, bullet markers) are cleaned and split into paragraph/sentence chunks before TTS. |
+| `content` | yes | 10–100 000 characters (`MIN_CONTENT_LENGTH`, `MAX_CONTENT_LENGTH`), valid UTF-8. Spoken script; inline `[CHAPTER: <Title>]` markers are extracted before synthesis and resolved to exact WAV-sample timestamps, while SSML tags and Markdown formatting (headings, bold/italic, code fences, links, raw URLs, bullet markers) are cleaned and split into chunks within Kokoro's 510-phoneme budget. |
 | `description` | no | Optional episode show notes / summary (distinct from the `content` TTS script), up to `MAX_CONTENT_LENGTH` characters. |
 | `voice_id` | no | Defaults to `DEFAULT_VOICE` (`af_heart`). Built-in Kokoro v1.0 English voices include US female (`af_heart`, `af_alloy`, `af_aoede`, `af_bella`, `af_jessica`, `af_kore`, `af_nicole`, `af_nova`, `af_river`, `af_sarah`, `af_sky`), US male (`am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`, `am_santa`), UK female (`bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`), and UK male (`bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`). Rejected if `VOICE_ALLOWLIST` is set and the id is not listed. |
 | `category` | no | Shown in the RSS `<category>` and description prefix. |
 | `image_url` | no | Optional per-episode artwork (`http://` or `https://` URL, or inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` up to 5 MiB), rendered as `<itunes:image>` on the RSS `<item>`. Inline data URIs are stored in object storage and rewritten to `/episodes/{id}/cover.png` (or `/p/{podcast_id}/episodes/{id}/cover.png`). |
-| `chapters` | no | Optional array of chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. |
+| `chapters` | no | Optional array of chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. When `content` also includes inline `[CHAPTER: <Title>]` markers, the worker resolves exact sample-accurate `start_seconds` and merges any matching chapter `url` / `image_url` metadata. |
 | `podcast_id` | no | Show slug. Empty publishes to the default `/podcast.xml` feed. |
 
 Unknown JSON fields are rejected (`400`).
@@ -439,9 +439,31 @@ Liveness (`/healthz`) always returns `200 {"status":"ok"}`. Readiness (`/readyz`
 
 ## MCP
 
-Streamable HTTP endpoint: `POST /mcp` (also `GET` / `DELETE` for session lifecycle). Same bearer token as REST.
+Stateless Streamable HTTP endpoint: `POST /mcp` (returns `405 Method Not Allowed` with `Allow: POST` on `GET`/`DELETE`, omits `Mcp-Session-Id`). Same 3-tier Bearer token as REST.
 
-Server implementation: `podcaster` v0.1.0.
+- **Server implementation:** `podcaster` `v0.4.0`
+- **Protocol:** MCP `2026-07-28` (`MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: <method>`, `Mcp-Name: <tool>` on `tools/call`, per-request `_meta` carrying `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`), plus backwards-compatible legacy JSON-RPC tool calls.
+- **Discovery & caching:** `server/discover` advertises `capabilities.extensions["io.modelcontextprotocol/tasks"]`, tools, and resources; static lists (`server/discover`, `tools/list`, `resources/templates/list`) carry `cacheScope: "public", ttlMs: 300000`, while principal-scoped reads (`resources/list`, `resources/read`) carry `cacheScope: "private"`.
+
+### Async Synthesis Tasks (`io.modelcontextprotocol/tasks`, `SEP-2663`)
+
+`publish_agent_update` returns a `task` handle (with `taskId == episode_id`, `status`, `pollInterval`, `resourceUri`, `chaptersUri`, `transcriptUri`) and annotates `_meta["io.modelcontextprotocol/related-task"]`. Track, update, or cancel async synthesis jobs directly via custom JSON-RPC methods (all enforcing the caller's 3-tier show scope):
+
+| Method | Params | Behavior |
+| --- | --- | --- |
+| `tasks/get` | `taskId` | Returns SEP-2663 task status (`working`, `completed`, `failed`, `cancelled`), linked `podcast://` URIs, and current episode payload. |
+| `tasks/update` | `taskId`, optional `title`, `description`, `category`, `image_url`, `chapters` | Updates episode metadata without re-running TTS and returns the updated task state. |
+| `tasks/cancel` | `taskId`, optional `reason` | Cancels a `PENDING` or `PROCESSING` episode (workers skip cancelled jobs; idempotent if already cancelled; rejects already `READY` episodes). |
+| `tasks/list` | optional `status`, `podcast_id`, `limit`, `offset` | Lists tasks visible to the authenticated principal. |
+
+### MCP Resources (`podcast://`)
+
+| Resource / Template URI | MIME type | Description |
+| --- | --- | --- |
+| `podcast://shows` | `application/json` | Catalog of podcast shows visible to the authenticated principal (never leaks other shows or listener secrets). |
+| `podcast://shows/{show_id}/episodes/{episode_id}` | `application/json` | Episode metadata, status, chapters, `task_id`, and linked transcript/chapter URIs. Use `show_id=default` for default-feed episodes. |
+| `podcast://shows/{show_id}/episodes/{episode_id}/transcript` | `text/plain` | Full episode script/transcript text. |
+| `podcast://shows/{show_id}/episodes/{episode_id}/chapters.json` | `application/json+chapters` | Podcasting 2.0 JSON Chapters document (`version: "1.2.0"`). |
 
 ### Tool `create_podcast`
 

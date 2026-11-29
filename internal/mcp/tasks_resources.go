@@ -1,0 +1,542 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
+
+	"github.com/tvaroska/podcaster/internal/app"
+	"github.com/tvaroska/podcaster/internal/auth"
+	"github.com/tvaroska/podcaster/internal/episode"
+	"github.com/tvaroska/podcaster/internal/store"
+)
+
+const (
+	// ProtocolVersion20260728 is the stateless MCP specification version supported on /mcp.
+	ProtocolVersion20260728 = "2026-07-28"
+	// ProtocolVersionMetaKey is the SEP-2575 per-request _meta key carrying the negotiated protocol version.
+	ProtocolVersionMetaKey = "io.modelcontextprotocol/protocolVersion"
+	// TasksExtensionURI identifies the SEP-2663 async Tasks extension advertised via capabilities.extensions.
+	TasksExtensionURI = "io.modelcontextprotocol/tasks"
+	// RelatedTaskMetaKey links tool call responses to their asynchronous synthesis task handle.
+	RelatedTaskMetaKey = "io.modelcontextprotocol/related-task"
+	// DefaultShowResourceSlug represents default-feed episodes (PodcastID == "") in podcast:// URIs.
+	DefaultShowResourceSlug = "default"
+	defaultTaskPollMs       = 5000
+)
+
+// TaskStatus is the SEP-2663 task lifecycle state mapped from durable Episode storage.
+type TaskStatus string
+
+const (
+	TaskStatusWorking   TaskStatus = "working"
+	TaskStatusCompleted TaskStatus = "completed"
+	TaskStatusFailed    TaskStatus = "failed"
+	TaskStatusCancelled TaskStatus = "cancelled"
+)
+
+// TaskHandle is the lightweight task reference returned when an async episode synthesis job is queued.
+type TaskHandle struct {
+	TaskID        string     `json:"taskId"`
+	Status        TaskStatus `json:"status"`
+	StatusMessage string     `json:"statusMessage,omitempty"`
+	CreatedAt     string     `json:"createdAt"`
+	LastUpdatedAt string     `json:"lastUpdatedAt"`
+	PollInterval  int        `json:"pollInterval,omitempty"`
+	ResourceURI   string     `json:"resourceUri"`
+	ChaptersURI   string     `json:"chaptersUri"`
+	TranscriptURI string     `json:"transcriptUri"`
+}
+
+// TaskState is the full SEP-2663 task representation returned by tasks/get, tasks/update, and tasks/cancel.
+type TaskState struct {
+	TaskHandle
+	Episode GetStatusOutput `json:"episode"`
+}
+
+type TaskGetParams struct {
+	mcpsdk.ParamsBase
+	TaskID string `json:"taskId"`
+}
+
+type TaskUpdateParams struct {
+	mcpsdk.ParamsBase
+	TaskID      string             `json:"taskId"`
+	Title       *string            `json:"title,omitempty"`
+	Description *string            `json:"description,omitempty"`
+	Category    *string            `json:"category,omitempty"`
+	ImageURL    *string            `json:"image_url,omitempty"`
+	Chapters    *[]episode.Chapter `json:"chapters,omitempty"`
+}
+
+type TaskCancelParams struct {
+	mcpsdk.ParamsBase
+	TaskID string `json:"taskId"`
+	Reason string `json:"reason,omitempty"`
+}
+
+type TaskListParams struct {
+	mcpsdk.ParamsBase
+	Status    string `json:"status,omitempty"`
+	PodcastID string `json:"podcast_id,omitempty"`
+	Limit     int    `json:"limit,omitempty"`
+	Offset    int    `json:"offset,omitempty"`
+}
+
+type TaskResult struct {
+	mcpsdk.ResultBase
+	TaskState
+}
+
+type TaskListResult struct {
+	mcpsdk.ResultBase
+	Tasks []TaskState `json:"tasks"`
+}
+
+func showSlugForEpisode(podcastID string) string {
+	if podcastID == "" {
+		return DefaultShowResourceSlug
+	}
+	return podcastID
+}
+
+func episodeResourceURI(podcastID, episodeID string) string {
+	return "podcast://shows/" + showSlugForEpisode(podcastID) + "/episodes/" + episodeID
+}
+
+func episodeTranscriptURI(podcastID, episodeID string) string {
+	return episodeResourceURI(podcastID, episodeID) + "/transcript"
+}
+
+func episodeChaptersURI(podcastID, episodeID string) string {
+	return episodeResourceURI(podcastID, episodeID) + "/chapters.json"
+}
+
+func mapEpisodeToTaskStatus(ep *episode.Episode) (TaskStatus, string) {
+	switch ep.Status {
+	case episode.StatusPending:
+		return TaskStatusWorking, "Queued for Kokoro-82M synthesis"
+	case episode.StatusProcessing:
+		return TaskStatusWorking, "Synthesizing audio and mastering MP3"
+	case episode.StatusReady:
+		return TaskStatusCompleted, "Episode ready in RSS feed"
+	case episode.StatusFailed:
+		if episode.IsCancelledMessage(ep.ErrorMessage) {
+			return TaskStatusCancelled, ep.ErrorMessage
+		}
+		if ep.ErrorMessage != "" {
+			return TaskStatusFailed, ep.ErrorMessage
+		}
+		return TaskStatusFailed, "Synthesis failed"
+	default:
+		return TaskStatusWorking, string(ep.PublicStatus())
+	}
+}
+
+func toTaskHandle(ep *episode.Episode) TaskHandle {
+	status, msg := mapEpisodeToTaskStatus(ep)
+	created := ep.CreatedAt.UTC().Format(time.RFC3339)
+	updated := created
+	if ep.PublishedAt != nil {
+		updated = ep.PublishedAt.UTC().Format(time.RFC3339)
+	}
+	poll := 0
+	if status == TaskStatusWorking {
+		poll = defaultTaskPollMs
+	}
+	return TaskHandle{
+		TaskID:        ep.ID,
+		Status:        status,
+		StatusMessage: msg,
+		CreatedAt:     created,
+		LastUpdatedAt: updated,
+		PollInterval:  poll,
+		ResourceURI:   episodeResourceURI(ep.PodcastID, ep.ID),
+		ChaptersURI:   episodeChaptersURI(ep.PodcastID, ep.ID),
+		TranscriptURI: episodeTranscriptURI(ep.PodcastID, ep.ID),
+	}
+}
+
+func toTaskState(ep *episode.Episode) TaskState {
+	return TaskState{
+		TaskHandle: toTaskHandle(ep),
+		Episode:    toStatusOutput(ep),
+	}
+}
+
+func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
+	p := principalOrAdmin(ctx)
+	if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
+		return errors.New("forbidden: default submit key cannot access user podcast episode")
+	}
+	if p.Role == auth.RolePodcastSubmitter && ep.PodcastID != p.PodcastID {
+		return errors.New("forbidden: submit key is scoped to podcast " + p.PodcastID)
+	}
+	return nil
+}
+
+func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
+	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/get",
+		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskGetParams) (*TaskResult, error) {
+			if params == nil || strings.TrimSpace(params.TaskID) == "" {
+				return nil, fmt.Errorf("taskId is required")
+			}
+			ep, err := a.Store.Get(ctx, strings.TrimSpace(params.TaskID))
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, fmt.Errorf("task not found: %s", params.TaskID)
+				}
+				return nil, err
+			}
+			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+				return nil, err
+			}
+			return &TaskResult{TaskState: toTaskState(ep)}, nil
+		})
+
+	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/update",
+		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskUpdateParams) (*TaskResult, error) {
+			if params == nil || strings.TrimSpace(params.TaskID) == "" {
+				return nil, fmt.Errorf("taskId is required")
+			}
+			id := strings.TrimSpace(params.TaskID)
+			ep, err := a.Store.Get(ctx, id)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, fmt.Errorf("task not found: %s", id)
+				}
+				return nil, err
+			}
+			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+				return nil, err
+			}
+			updated, err := a.UpdateEpisode(ctx, id, episode.UpdateInput{
+				Title:       params.Title,
+				Description: params.Description,
+				Category:    params.Category,
+				ImageURL:    params.ImageURL,
+				Chapters:    params.Chapters,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &TaskResult{TaskState: toTaskState(updated)}, nil
+		})
+
+	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/cancel",
+		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskCancelParams) (*TaskResult, error) {
+			if params == nil || strings.TrimSpace(params.TaskID) == "" {
+				return nil, fmt.Errorf("taskId is required")
+			}
+			id := strings.TrimSpace(params.TaskID)
+			ep, err := a.Store.Get(ctx, id)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, fmt.Errorf("task not found: %s", id)
+				}
+				return nil, err
+			}
+			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+				return nil, err
+			}
+			cancelled, err := a.CancelEpisode(ctx, id, params.Reason)
+			if err != nil {
+				if errors.Is(err, store.ErrConflict) {
+					return nil, fmt.Errorf("task %s cannot be cancelled in its current state", id)
+				}
+				return nil, err
+			}
+			return &TaskResult{TaskState: toTaskState(cancelled)}, nil
+		})
+
+	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/list",
+		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskListParams) (*TaskListResult, error) {
+			if params == nil {
+				params = &TaskListParams{}
+			}
+			limit := params.Limit
+			if limit > 100 {
+				limit = 100
+			}
+			filter := episode.ListFilter{
+				PodcastID: strings.ToLower(strings.TrimSpace(params.PodcastID)),
+				Limit:     limit,
+				Offset:    params.Offset,
+			}
+			if st := strings.ToLower(strings.TrimSpace(params.Status)); st != "" {
+				switch TaskStatus(st) {
+				case TaskStatusCompleted:
+					filter.Status = episode.StatusReady
+				case TaskStatusFailed, TaskStatusCancelled:
+					filter.Status = episode.StatusFailed
+				}
+			}
+			p := principalOrAdmin(ctx)
+			switch p.Role {
+			case auth.RoleDefaultSubmitter:
+				if filter.PodcastID != "" {
+					return nil, errors.New("forbidden: default submit key cannot list user podcast tasks")
+				}
+				filter.OnlyDefault = true
+			case auth.RolePodcastSubmitter:
+				if filter.PodcastID != "" && filter.PodcastID != p.PodcastID {
+					return nil, errors.New("forbidden: submit key is scoped to podcast " + p.PodcastID)
+				}
+				filter.PodcastID = p.PodcastID
+			}
+			eps, err := a.Store.List(ctx, filter)
+			if err != nil {
+				return nil, err
+			}
+			wantTaskStatus := TaskStatus(strings.ToLower(strings.TrimSpace(params.Status)))
+			tasks := make([]TaskState, 0, len(eps))
+			for _, ep := range eps {
+				ts := toTaskState(ep)
+				if wantTaskStatus != "" && ts.Status != wantTaskStatus {
+					continue
+				}
+				tasks = append(tasks, ts)
+			}
+			return &TaskListResult{Tasks: tasks}, nil
+		})
+}
+
+func registerResources(s *mcpsdk.Server, a *app.App) {
+	s.AddResource(&mcpsdk.Resource{
+		URI:         "podcast://shows",
+		Name:        "shows",
+		Title:       "Authorized Podcast Shows",
+		Description: "JSON catalog of private podcast shows visible to the authenticated principal.",
+		MIMEType:    "application/json",
+	}, func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+		p := principalOrAdmin(ctx)
+		type showSummary struct {
+			ID          string `json:"id"`
+			Title       string `json:"title"`
+			Description string `json:"description,omitempty"`
+			Author      string `json:"author,omitempty"`
+			FeedURL     string `json:"feed_url"`
+		}
+		shows := make([]showSummary, 0)
+		if p.Role == auth.RoleAdmin || p.Role == auth.RoleDefaultSubmitter {
+			shows = append(shows, showSummary{
+				ID:          DefaultShowResourceSlug,
+				Title:       a.Cfg.PodcastTitle,
+				Description: a.Cfg.PodcastDescription,
+				Author:      a.Cfg.PodcastAuthor,
+				FeedURL:     a.Cfg.PublicBaseURL + "/podcast.xml",
+			})
+		}
+		switch p.Role {
+		case auth.RoleAdmin:
+			list, err := a.Store.ListPodcasts(ctx)
+			if err != nil {
+				return nil, err
+			}
+			for _, sh := range list {
+				shows = append(shows, showSummary{
+					ID:          sh.ID,
+					Title:       sh.Title,
+					Description: sh.Description,
+					Author:      sh.Author,
+					FeedURL:     a.Cfg.PublicBaseURL + sh.FeedPath(),
+				})
+			}
+		case auth.RolePodcastSubmitter:
+			sh, err := a.Store.GetPodcast(ctx, p.PodcastID)
+			if err != nil {
+				if errors.Is(err, store.ErrNotFound) {
+					return nil, mcpsdk.ResourceNotFoundError(req.Params.URI)
+				}
+				return nil, err
+			}
+			shows = append(shows, showSummary{
+				ID:          sh.ID,
+				Title:       sh.Title,
+				Description: sh.Description,
+				Author:      sh.Author,
+				FeedURL:     a.Cfg.PublicBaseURL + sh.FeedPath(),
+			})
+		}
+		raw, err := json.Marshal(map[string]any{"shows": shows})
+		if err != nil {
+			return nil, err
+		}
+		return &mcpsdk.ReadResourceResult{
+			Cacheable: mcpsdk.Cacheable{TTLMs: 30_000, CacheScope: "private"},
+			Contents: []*mcpsdk.ResourceContents{{
+				URI:      req.Params.URI,
+				MIMEType: "application/json",
+				Text:     string(raw),
+			}},
+		}, nil
+	})
+
+	readEpisodeResource := func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+		uri := req.Params.URI
+		showID, epID, sub, ok := parseEpisodeResourceURI(uri)
+		if !ok {
+			return nil, mcpsdk.ResourceNotFoundError(uri)
+		}
+		ep, err := a.Store.Get(ctx, epID)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
+				return nil, mcpsdk.ResourceNotFoundError(uri)
+			}
+			return nil, err
+		}
+		if showSlugForEpisode(ep.PodcastID) != showID {
+			return nil, mcpsdk.ResourceNotFoundError(uri)
+		}
+		if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+			return nil, err
+		}
+
+		ttl := 15_000
+		if ep.Status == episode.StatusReady {
+			ttl = 300_000
+		}
+
+		switch sub {
+		case "":
+			type episodeResourceDoc struct {
+				GetStatusOutput
+				TranscriptURI string `json:"transcript_uri"`
+				ChaptersURI   string `json:"chapters_uri"`
+				TaskID        string `json:"task_id"`
+			}
+			doc := episodeResourceDoc{
+				GetStatusOutput: toStatusOutput(ep),
+				TranscriptURI:   episodeTranscriptURI(ep.PodcastID, ep.ID),
+				ChaptersURI:     episodeChaptersURI(ep.PodcastID, ep.ID),
+				TaskID:          ep.ID,
+			}
+			raw, err := json.Marshal(doc)
+			if err != nil {
+				return nil, err
+			}
+			return &mcpsdk.ReadResourceResult{
+				Cacheable: mcpsdk.Cacheable{TTLMs: ttl, CacheScope: "private"},
+				Contents: []*mcpsdk.ResourceContents{{
+					URI:      uri,
+					MIMEType: "application/json",
+					Text:     string(raw),
+				}},
+			}, nil
+
+		case "transcript":
+			return &mcpsdk.ReadResourceResult{
+				Cacheable: mcpsdk.Cacheable{TTLMs: ttl, CacheScope: "private"},
+				Contents: []*mcpsdk.ResourceContents{{
+					URI:      uri,
+					MIMEType: "text/plain; charset=utf-8",
+					Text:     ep.ScriptText,
+				}},
+			}, nil
+
+		case "chapters.json":
+			type jsonChapter struct {
+				StartTime float64 `json:"startTime"`
+				Title     string  `json:"title"`
+				URL       string  `json:"url,omitempty"`
+				Img       string  `json:"img,omitempty"`
+			}
+			chapters := make([]jsonChapter, 0, len(ep.Chapters))
+			for _, ch := range ep.Chapters {
+				chapters = append(chapters, jsonChapter{
+					StartTime: ch.StartSeconds,
+					Title:     ch.Title,
+					URL:       ch.URL,
+					Img:       ch.ImageURL,
+				})
+			}
+			raw, err := json.Marshal(map[string]any{
+				"version":  "1.2.0",
+				"chapters": chapters,
+			})
+			if err != nil {
+				return nil, err
+			}
+			return &mcpsdk.ReadResourceResult{
+				Cacheable: mcpsdk.Cacheable{TTLMs: ttl, CacheScope: "private"},
+				Contents: []*mcpsdk.ResourceContents{{
+					URI:      uri,
+					MIMEType: "application/json+chapters",
+					Text:     string(raw),
+				}},
+			}, nil
+		default:
+			return nil, mcpsdk.ResourceNotFoundError(uri)
+		}
+	}
+
+	s.AddResourceTemplate(&mcpsdk.ResourceTemplate{
+		URITemplate: "podcast://shows/{show_id}/episodes/{episode_id}",
+		Name:        "episode_metadata",
+		Title:       "Episode Metadata",
+		Description: "Episode metadata, synthesis status, chapters, and linked transcript/chapter resource URIs. Use show_id='default' for the default feed.",
+		MIMEType:    "application/json",
+	}, readEpisodeResource)
+
+	s.AddResourceTemplate(&mcpsdk.ResourceTemplate{
+		URITemplate: "podcast://shows/{show_id}/episodes/{episode_id}/transcript",
+		Name:        "episode_transcript",
+		Title:       "Episode Transcript",
+		Description: "Full script/transcript text for a podcast episode.",
+		MIMEType:    "text/plain",
+	}, readEpisodeResource)
+
+	s.AddResourceTemplate(&mcpsdk.ResourceTemplate{
+		URITemplate: "podcast://shows/{show_id}/episodes/{episode_id}/chapters.json",
+		Name:        "episode_chapters",
+		Title:       "Episode Chapters (Podcasting 2.0 JSON)",
+		Description: "Podcasting 2.0 JSON Chapters document (version 1.2.0) for a podcast episode.",
+		MIMEType:    "application/json+chapters",
+	}, readEpisodeResource)
+}
+
+func parseEpisodeResourceURI(uri string) (showID, episodeID, subresource string, ok bool) {
+	const prefix = "podcast://shows/"
+	if !strings.HasPrefix(uri, prefix) {
+		return "", "", "", false
+	}
+	rest := strings.TrimPrefix(uri, prefix)
+	parts := strings.Split(rest, "/")
+	if len(parts) != 3 && len(parts) != 4 {
+		return "", "", "", false
+	}
+	if parts[1] != "episodes" {
+		return "", "", "", false
+	}
+	showID = strings.ToLower(strings.TrimSpace(parts[0]))
+	episodeID = strings.TrimSpace(parts[2])
+	if showID == "" || episodeID == "" || strings.Contains(showID, "..") || strings.Contains(episodeID, "..") {
+		return "", "", "", false
+	}
+	if len(parts) == 4 {
+		subresource = parts[3]
+		if subresource != "transcript" && subresource != "chapters.json" {
+			return "", "", "", false
+		}
+	}
+	return showID, episodeID, subresource, true
+}
+
+func setCacheablePolicy(_ context.Context, req mcpsdk.Request, c *mcpsdk.Cacheable) {
+	if c.CacheScope != "" {
+		return
+	}
+	switch req.(type) {
+	case *mcpsdk.ListResourcesRequest, *mcpsdk.ReadResourceRequest:
+		c.TTLMs = 30_000
+		c.CacheScope = "private"
+	default:
+		c.TTLMs = 300_000
+		c.CacheScope = "public"
+	}
+}

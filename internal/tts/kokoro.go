@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -82,6 +83,7 @@ type KokoroEngine struct {
 	Concurrency  int
 	FFmpegBin    string
 	DefaultVoice string
+	Phonetics    []PhoneticEntry
 }
 
 // ResolveSpeakerID maps a Kokoro voice name (e.g. "af_heart", "am_adam", "bf_emma"),
@@ -332,7 +334,7 @@ func (k *KokoroEngine) resolvePaths() (bin, model, voices, tokens, dataDir, dict
 }
 
 func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*Result, error) {
-	chunks := PreprocessWithBreaks(text)
+	chunks := PreprocessWithOptions(text, PreprocessOptions{Overlay: k.Phonetics})
 	if len(chunks) == 0 {
 		return nil, fmt.Errorf("empty text after preprocessing")
 	}
@@ -386,6 +388,7 @@ func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*R
 		defer cancel()
 
 		sem := make(chan struct{}, concurrency)
+		completed := make([]atomic.Bool, len(chunks))
 		var (
 			wg       sync.WaitGroup
 			errOnce  sync.Once
@@ -409,7 +412,7 @@ func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*R
 				break
 			}
 			wg.Add(1)
-			go func(text, wav string, trailingSilence time.Duration) {
+			go func(idx int, text, wav string, trailingSilence time.Duration) {
 				defer wg.Done()
 				defer func() { <-sem }()
 				if err := k.runKokoro(runCtx, bin, model, voices, tokens, dataDir, dictDir, lexicon, sid, text, wav, trailingSilence); err != nil {
@@ -417,24 +420,29 @@ func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*R
 						firstErr = err
 						cancel()
 					})
+					return
 				}
-			}(chunk.Text, wavs[i], silences[i])
+				completed[idx].Store(true)
+			}(i, chunk.Text, wavs[i], silences[i])
 		}
 		wg.Wait()
 		if firstErr != nil {
 			// If a parallel child process was OOM-killed ("signal: killed") while the
-			// parent context is still active, fall back to synthesizing any missing
-			// chunks sequentially (1 process at a time) so transient memory spikes self-heal.
+			// parent context is still active, fall back to synthesizing any incomplete
+			// chunks sequentially (1 process at a time) so transient memory spikes self-heal
+			// without reusing partially written WAV files.
 			if ctx.Err() == nil && isOOMKilledError(firstErr) {
 				for i, chunk := range chunks {
-					if st, statErr := os.Stat(wavs[i]); statErr == nil && st.Size() > 0 {
+					if completed[i].Load() {
 						continue
 					}
+					_ = os.Remove(wavs[i])
 					if retryErr := k.runKokoro(ctx, bin, model, voices, tokens, dataDir, dictDir, lexicon, sid, chunk.Text, wavs[i], silences[i]); retryErr != nil {
 						cleanupVoices()
 						_ = os.RemoveAll(tmp)
 						return nil, retryErr
 					}
+					completed[i].Store(true)
 				}
 			} else {
 				cleanupVoices()
@@ -444,6 +452,8 @@ func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*R
 		}
 	}
 	cleanupVoices()
+
+	chapters := resolveChunkChapters(chunks, wavs)
 
 	srcWAV := wavs[0]
 	if len(wavs) > 1 {
@@ -475,6 +485,7 @@ func (k *KokoroEngine) Synthesize(ctx context.Context, text, voiceID string) (*R
 		},
 		ContentType: "audio/mpeg",
 		Extension:   "mp3",
+		Chapters:    chapters,
 	}, nil
 }
 

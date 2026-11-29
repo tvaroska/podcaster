@@ -17,7 +17,7 @@ if [[ -n "${unformatted}" ]]; then
 fi
 go vet ./...
 if [[ $# -eq 0 ]]; then
-  go test ./...
+  go test -race ./...
 else
-  go test "$@"
+  go test -race "$@"
 fi

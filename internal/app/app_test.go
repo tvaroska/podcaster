@@ -10,6 +10,7 @@ import (
 	"image/png"
 	"io"
 	"log/slog"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"github.com/tvaroska/podcaster/internal/podcast"
 	"github.com/tvaroska/podcaster/internal/storage"
 	"github.com/tvaroska/podcaster/internal/store"
+	"github.com/tvaroska/podcaster/internal/tts"
 )
 
 type spyDispatcher struct {
@@ -602,5 +604,77 @@ func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
 	_ = epRC2.Close()
 	if !bytes.Equal(gotEpBytes2, png2) {
 		t.Fatalf("updated episode cover bytes mismatch")
+	}
+}
+
+func TestOpenEnginePhoneticsOverlayAndCancelEpisode(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "phonetics.json")
+	if err := os.WriteFile(validPath, []byte(`{"MyBrand": "My Brand", "AcmeAI": "Acme A I"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	eng, err := openEngine(&config.Config{
+		TTSEngine:        config.EngineKokoro,
+		KokoroModelDir:   "/opt/kokoro",
+		TTSPhoneticsFile: validPath,
+	})
+	if err != nil {
+		t.Fatalf("openEngine valid overlay: %v", err)
+	}
+	keng, ok := eng.(*tts.KokoroEngine)
+	if !ok || len(keng.Phonetics) != 2 {
+		t.Fatalf("expected KokoroEngine with 2 phonetics entries, got %#v", eng)
+	}
+
+	badPath := filepath.Join(dir, "bad.json")
+	if err := os.WriteFile(badPath, []byte(`{not json`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := openEngine(&config.Config{
+		TTSEngine:        config.EngineMock,
+		TTSPhoneticsFile: badPath,
+	}); err == nil {
+		t.Fatal("expected openEngine to fail fast on invalid TTS_PHONETICS_FILE")
+	}
+
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(dir, "cancel.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	a := &App{Store: st, Log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+
+	now := time.Now().UTC()
+	for _, ep := range []*episode.Episode{
+		{ID: "ep_pend", Title: "P", ScriptText: "Hello", Status: episode.StatusPending, CreatedAt: now},
+		{ID: "ep_proc", Title: "R", ScriptText: "Hello", Status: episode.StatusProcessing, CreatedAt: now},
+		{ID: "ep_done", Title: "D", ScriptText: "Hello", Status: episode.StatusReady, CreatedAt: now},
+	} {
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	c1, err := a.CancelEpisode(ctx, "ep_pend", "stale draft")
+	if err != nil || c1.Status != episode.StatusFailed || !episode.IsCancelledMessage(c1.ErrorMessage) {
+		t.Fatalf("cancel pending failed: ep=%+v err=%v", c1, err)
+	}
+	// Repeat cancel is idempotent.
+	c1Again, err := a.CancelEpisode(ctx, "ep_pend", "ignored")
+	if err != nil || c1Again.ErrorMessage != c1.ErrorMessage {
+		t.Fatalf("idempotent cancel failed: ep=%+v err=%v", c1Again, err)
+	}
+
+	c2, err := a.CancelEpisode(ctx, "ep_proc", "")
+	if err != nil || c2.Status != episode.StatusFailed || !episode.IsCancelledMessage(c2.ErrorMessage) {
+		t.Fatalf("cancel processing failed: ep=%+v err=%v", c2, err)
+	}
+
+	if _, err := a.CancelEpisode(ctx, "ep_done", "too late"); !errors.Is(err, store.ErrConflict) {
+		t.Fatalf("expected ErrConflict cancelling READY episode, got %v", err)
+	}
+	if _, err := a.CancelEpisode(ctx, "ep_missing", ""); !errors.Is(err, store.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound cancelling missing episode, got %v", err)
 	}
 }
