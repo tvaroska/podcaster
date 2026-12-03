@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/xml"
 	"image"
 	"image/color"
 	"image/png"
@@ -1192,5 +1193,78 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 	}
 	if !strings.Contains(feedXML, `<itunes:image href="`+wantEpCoverURL+`"></itunes:image>`) {
 		t.Fatalf("RSS XML missing hosted episode cover URL:\n%s", feedXML)
+	}
+}
+
+func TestPodcastXMLPreservesRequestOrderWhenWorkersFinishOutOfOrder(t *testing.T) {
+	application, _, h := testApp(t)
+	ctx := context.Background()
+
+	createRR := httptest.NewRecorder()
+	createReq := httptest.NewRequest(http.MethodPost, "/v1/podcasts", strings.NewReader(`{"id":"alice","title":"Alice Flight Prep"}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	createReq.Header.Set("Authorization", "Bearer secret-key")
+	h.ServeHTTP(createRR, createReq)
+	if createRR.Code != http.StatusCreated {
+		t.Fatalf("create alice: %d %s", createRR.Code, createRR.Body.String())
+	}
+	var alice map[string]any
+	if err := json.Unmarshal(createRR.Body.Bytes(), &alice); err != nil {
+		t.Fatal(err)
+	}
+	aliceTok, _ := alice["token"].(string)
+
+	c1 := time.Date(2026, 12, 3, 17, 48, 53, 0, time.UTC)
+	p1 := time.Date(2026, 12, 3, 17, 59, 58, 0, time.UTC)
+	c2 := time.Date(2026, 12, 3, 17, 49, 15, 0, time.UTC)
+	p2 := time.Date(2026, 12, 3, 18, 0, 17, 0, time.UTC)
+	c3 := time.Date(2026, 12, 3, 17, 49, 37, 0, time.UTC)
+	p3 := time.Date(2026, 12, 3, 17, 59, 9, 0, time.UTC)
+
+	seed := []*episode.Episode{
+		{ID: "ep_p1", PodcastID: "alice", Title: "Part 1", ScriptText: "Part one.", Status: episode.StatusReady, CreatedAt: c1, PublishedAt: &p1},
+		{ID: "ep_p2", PodcastID: "alice", Title: "Part 2", ScriptText: "Part two.", Status: episode.StatusReady, CreatedAt: c2, PublishedAt: &p2},
+		{ID: "ep_p3", PodcastID: "alice", Title: "Part 3", ScriptText: "Part three.", Status: episode.StatusReady, CreatedAt: c3, PublishedAt: &p3},
+	}
+	for _, ep := range seed {
+		if err := application.Store.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	feedRR := httptest.NewRecorder()
+	h.ServeHTTP(feedRR, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+aliceTok, nil))
+	if feedRR.Code != http.StatusOK {
+		t.Fatalf("alice feed: %d %s", feedRR.Code, feedRR.Body.String())
+	}
+
+	var doc struct {
+		Channel struct {
+			LastBuildDate string `xml:"lastBuildDate"`
+			Items         []struct {
+				GUID    string `xml:"guid"`
+				PubDate string `xml:"pubDate"`
+			} `xml:"item"`
+		} `xml:"channel"`
+	}
+	if err := xml.Unmarshal(feedRR.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("xml.Unmarshal: %v\n%s", err, feedRR.Body.String())
+	}
+	if len(doc.Channel.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(doc.Channel.Items))
+	}
+	wantGUIDs := []string{"ep_p3", "ep_p2", "ep_p1"}
+	wantPubs := []string{
+		c3.Format(time.RFC1123Z),
+		c2.Format(time.RFC1123Z),
+		c1.Format(time.RFC1123Z),
+	}
+	for i, it := range doc.Channel.Items {
+		if it.GUID != wantGUIDs[i] || it.PubDate != wantPubs[i] {
+			t.Errorf("item[%d] = (%s, %q), want (%s, %q)", i, it.GUID, it.PubDate, wantGUIDs[i], wantPubs[i])
+		}
+	}
+	if doc.Channel.LastBuildDate != p2.Format(time.RFC1123Z) {
+		t.Fatalf("lastBuildDate = %q, want %q", doc.Channel.LastBuildDate, p2.Format(time.RFC1123Z))
 	}
 }

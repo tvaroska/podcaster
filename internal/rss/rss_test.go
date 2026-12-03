@@ -1,6 +1,7 @@
 package rss
 
 import (
+	"encoding/xml"
 	"strings"
 	"testing"
 	"time"
@@ -175,5 +176,212 @@ func TestBuildMetadataAndChapters(t *testing.T) {
 	}
 	if strings.Contains(s, "Deep Dive: Custom show notes") {
 		t.Errorf("expected custom Description not to be prefixed with Category in:\n%s", s)
+	}
+}
+
+type parsedRSS struct {
+	Channel struct {
+		LastBuildDate string `xml:"lastBuildDate"`
+		Items         []struct {
+			Title   string `xml:"title"`
+			PubDate string `xml:"pubDate"`
+			GUID    string `xml:"guid"`
+		} `xml:"item"`
+	} `xml:"channel"`
+}
+
+func decodeRSS(t *testing.T, raw []byte) parsedRSS {
+	t.Helper()
+	var doc parsedRSS
+	if err := xml.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("xml.Unmarshal: %v\n%s", err, string(raw))
+	}
+	return doc
+}
+
+func TestBuildRequestOrderWithOutOfOrderCompletion(t *testing.T) {
+	ch := Channel{Title: "Flight Prep", Link: "https://podcast.example.com/p/alice"}
+
+	c1 := time.Date(2026, 12, 3, 17, 48, 53, 0, time.UTC)
+	p1 := time.Date(2026, 12, 3, 17, 59, 58, 0, time.UTC)
+	c2 := time.Date(2026, 12, 3, 17, 49, 15, 0, time.UTC)
+	p2 := time.Date(2026, 12, 3, 18, 0, 17, 0, time.UTC)
+	c3 := time.Date(2026, 12, 3, 17, 49, 37, 0, time.UTC)
+	p3 := time.Date(2026, 12, 3, 17, 59, 9, 0, time.UTC)
+
+	part1 := &episode.Episode{
+		ID: "ep_part1", Title: "Flight Prep Part 1", ScriptText: "Part one.",
+		Status: episode.StatusReady, FileSizeBytes: 100, ContentType: "audio/mpeg",
+		CreatedAt: c1, PublishedAt: &p1,
+	}
+	part2 := &episode.Episode{
+		ID: "ep_part2", Title: "Flight Prep Part 2", ScriptText: "Part two.",
+		Status: episode.StatusReady, FileSizeBytes: 100, ContentType: "audio/mpeg",
+		CreatedAt: c2, PublishedAt: &p2,
+	}
+	part3 := &episode.Episode{
+		ID: "ep_part3", Title: "Flight Prep Part 3", ScriptText: "Part three.",
+		Status: episode.StatusReady, FileSizeBytes: 100, ContentType: "audio/mpeg",
+		CreatedAt: c3, PublishedAt: &p3,
+	}
+
+	inputs := []struct {
+		name string
+		eps  []*episode.Episode
+	}{
+		{name: "created_at_desc", eps: []*episode.Episode{part3, part2, part1}},
+		{name: "scrambled_completion_order", eps: []*episode.Episode{part2, part1, part3}},
+	}
+
+	for _, tc := range inputs {
+		t.Run(tc.name, func(t *testing.T) {
+			origFirst := tc.eps[0].ID
+			origLast := tc.eps[len(tc.eps)-1].ID
+
+			xmlb, err := Build(ch, tc.eps, ItemOptions{BaseURL: "https://podcast.example.com"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Caller's input slice must not be mutated in place.
+			if tc.eps[0].ID != origFirst || tc.eps[len(tc.eps)-1].ID != origLast {
+				t.Fatalf("Build mutated caller slice order")
+			}
+
+			doc := decodeRSS(t, xmlb)
+			if len(doc.Channel.Items) != 3 {
+				t.Fatalf("got %d items, want 3", len(doc.Channel.Items))
+			}
+
+			wantGUIDs := []string{"ep_part3", "ep_part2", "ep_part1"}
+			wantPubs := []string{
+				c3.Format(time.RFC1123Z),
+				c2.Format(time.RFC1123Z),
+				c1.Format(time.RFC1123Z),
+			}
+			for i := range doc.Channel.Items {
+				if doc.Channel.Items[i].GUID != wantGUIDs[i] {
+					t.Errorf("item[%d] GUID = %s, want %s", i, doc.Channel.Items[i].GUID, wantGUIDs[i])
+				}
+				if doc.Channel.Items[i].PubDate != wantPubs[i] {
+					t.Errorf("item[%d] pubDate = %q, want %q", i, doc.Channel.Items[i].PubDate, wantPubs[i])
+				}
+			}
+
+			wantLastBuild := p2.Format(time.RFC1123Z)
+			if doc.Channel.LastBuildDate != wantLastBuild {
+				t.Fatalf("lastBuildDate = %q, want %q", doc.Channel.LastBuildDate, wantLastBuild)
+			}
+		})
+	}
+}
+
+func TestBuildSameSecondBurstStrictlyDecreasingPubDate(t *testing.T) {
+	ch := Channel{Title: "Burst Show", Link: "https://podcast.example.com"}
+	base := time.Date(2026, 12, 3, 17, 49, 53, 0, time.UTC)
+	pubLater := base.Add(2 * time.Minute)
+
+	eps := []*episode.Episode{
+		{
+			ID: "ep_p1", Title: "Part 1", ScriptText: "One", Status: episode.StatusReady,
+			CreatedAt: base.Add(100 * time.Millisecond), PublishedAt: &pubLater,
+		},
+		{
+			ID: "ep_p3", Title: "Part 3", ScriptText: "Three", Status: episode.StatusReady,
+			CreatedAt: base.Add(500 * time.Millisecond), PublishedAt: &pubLater,
+		},
+		{
+			ID: "ep_p2", Title: "Part 2", ScriptText: "Two", Status: episode.StatusReady,
+			CreatedAt: base.Add(300 * time.Millisecond), PublishedAt: &pubLater,
+		},
+	}
+
+	xmlb, err := Build(ch, eps, ItemOptions{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := decodeRSS(t, xmlb)
+	if len(doc.Channel.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(doc.Channel.Items))
+	}
+
+	wantGUIDs := []string{"ep_p3", "ep_p2", "ep_p1"}
+	wantPubs := []string{
+		base.Format(time.RFC1123Z),
+		base.Add(-1 * time.Second).Format(time.RFC1123Z),
+		base.Add(-2 * time.Second).Format(time.RFC1123Z),
+	}
+	for i := range doc.Channel.Items {
+		if doc.Channel.Items[i].GUID != wantGUIDs[i] {
+			t.Errorf("item[%d] GUID = %s, want %s", i, doc.Channel.Items[i].GUID, wantGUIDs[i])
+		}
+		if doc.Channel.Items[i].PubDate != wantPubs[i] {
+			t.Errorf("item[%d] pubDate = %q, want %q", i, doc.Channel.Items[i].PubDate, wantPubs[i])
+		}
+	}
+}
+
+func TestBuildLastBuildDateAdvancesOnLateOlderEpisode(t *testing.T) {
+	ch := Channel{Title: "Progress Show", Link: "https://podcast.example.com"}
+	c1 := time.Date(2026, 12, 3, 17, 48, 53, 0, time.UTC)
+	p1 := time.Date(2026, 12, 3, 17, 59, 58, 0, time.UTC)
+	c3 := time.Date(2026, 12, 3, 17, 49, 37, 0, time.UTC)
+	p3 := time.Date(2026, 12, 3, 17, 59, 9, 0, time.UTC)
+
+	ep3 := &episode.Episode{
+		ID: "ep_part3", Title: "Part 3", ScriptText: "Three",
+		Status: episode.StatusReady, CreatedAt: c3, PublishedAt: &p3,
+	}
+	ep1Pending := &episode.Episode{
+		ID: "ep_part1", Title: "Part 1", ScriptText: "One",
+		Status: episode.StatusProcessing, CreatedAt: c1,
+	}
+
+	firstXML, err := Build(ch, []*episode.Episode{ep3, ep1Pending}, ItemOptions{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstDoc := decodeRSS(t, firstXML)
+	if firstDoc.Channel.LastBuildDate != p3.Format(time.RFC1123Z) {
+		t.Fatalf("initial lastBuildDate = %q, want %q", firstDoc.Channel.LastBuildDate, p3.Format(time.RFC1123Z))
+	}
+
+	ep1Ready := &episode.Episode{
+		ID: "ep_part1", Title: "Part 1", ScriptText: "One",
+		Status: episode.StatusReady, CreatedAt: c1, PublishedAt: &p1,
+	}
+	secondXML, err := Build(ch, []*episode.Episode{ep3, ep1Ready}, ItemOptions{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDoc := decodeRSS(t, secondXML)
+	if secondDoc.Channel.LastBuildDate != p1.Format(time.RFC1123Z) {
+		t.Fatalf("advanced lastBuildDate = %q, want %q", secondDoc.Channel.LastBuildDate, p1.Format(time.RFC1123Z))
+	}
+}
+
+func TestBuildZeroCreatedAtFallsBackToPublishedAt(t *testing.T) {
+	ch := Channel{Title: "Legacy Show", Link: "https://podcast.example.com"}
+	pub := time.Date(2026, 12, 3, 18, 0, 0, 0, time.UTC)
+	xmlb, err := Build(ch, []*episode.Episode{
+		{
+			ID:          "ep_legacy",
+			Title:       "Legacy Item",
+			ScriptText:  "Hello",
+			Status:      episode.StatusReady,
+			PublishedAt: &pub,
+		},
+	}, ItemOptions{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc := decodeRSS(t, xmlb)
+	if len(doc.Channel.Items) != 1 {
+		t.Fatalf("got %d items, want 1", len(doc.Channel.Items))
+	}
+	if doc.Channel.Items[0].PubDate != pub.Format(time.RFC1123Z) {
+		t.Fatalf("pubDate = %q, want %q", doc.Channel.Items[0].PubDate, pub.Format(time.RFC1123Z))
+	}
+	if strings.Contains(doc.Channel.Items[0].PubDate, "0001") {
+		t.Fatalf("pubDate leaked zero year: %q", doc.Channel.Items[0].PubDate)
 	}
 }

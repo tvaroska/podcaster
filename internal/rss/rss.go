@@ -4,6 +4,7 @@ import (
 	"encoding/xml"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -137,20 +138,66 @@ type enclosure struct {
 	Type   string `xml:"type,attr"`
 }
 
+func requestTime(ep *episode.Episode) time.Time {
+	if ep == nil {
+		return time.Time{}
+	}
+	if !ep.CreatedAt.IsZero() {
+		return ep.CreatedAt.UTC()
+	}
+	if ep.PublishedAt != nil {
+		return ep.PublishedAt.UTC()
+	}
+	return time.Time{}
+}
+
 // Build renders an RSS 2.0 + iTunes podcast feed. Only READY episodes are included.
 func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, error) {
-	items := make([]item, 0, len(episodes))
-	var latest time.Time
+	// Parallel Cloud Run workers finish synthesis out of request order (shorter
+	// episodes beat earlier longer ones). Sort READY items and derive <pubDate>
+	// from request submission time (CreatedAt) so podcast apps preserve request
+	// order, while still advancing <lastBuildDate> on PublishedAt.
+	ready := make([]*episode.Episode, 0, len(episodes))
 	for _, ep := range episodes {
-		if ep.Status != episode.StatusReady {
-			continue
+		if ep != nil && ep.Status == episode.StatusReady {
+			ready = append(ready, ep)
 		}
-		pub := ep.CreatedAt
+	}
+	slices.SortStableFunc(ready, func(a, b *episode.Episode) int {
+		ta, tb := requestTime(a), requestTime(b)
+		if ta.After(tb) {
+			return -1
+		}
+		if tb.After(ta) {
+			return 1
+		}
+		return 0
+	})
+
+	items := make([]item, 0, len(ready))
+	var (
+		latest  time.Time
+		prevPub time.Time
+		hasPrev bool
+	)
+	for _, ep := range ready {
+		pub := requestTime(ep).Truncate(time.Second)
+		if !pub.IsZero() {
+			// Prevent RFC1123Z 1-second truncation ties on rapid same-second bursts.
+			if hasPrev && !pub.Before(prevPub) {
+				pub = prevPub.Add(-time.Second)
+			}
+			prevPub = pub
+			hasPrev = true
+		}
+		buildAt := requestTime(ep)
 		if ep.PublishedAt != nil {
-			pub = *ep.PublishedAt
+			if p := ep.PublishedAt.UTC(); p.After(buildAt) {
+				buildAt = p
+			}
 		}
-		if pub.After(latest) {
-			latest = pub
+		if buildAt.After(latest) {
+			latest = buildAt
 		}
 		ct := ep.ContentType
 		if ct == "" {
