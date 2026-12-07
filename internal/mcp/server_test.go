@@ -3,6 +3,7 @@ package mcp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"path/filepath"
@@ -73,7 +74,8 @@ func testSession(t *testing.T) (*app.App, *mcpsdk.ClientSession) {
 	}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client", Version: "v0.0.1"}, nil)
 	t1, t2 := mcpsdk.NewInMemoryTransports()
-	if _, err := srv.Connect(context.Background(), t1, nil); err != nil {
+	adminCtx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleAdmin})
+	if _, err := srv.Connect(adminCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
 	session, err := client.Connect(context.Background(), t2, nil)
@@ -669,4 +671,37 @@ func TestMCPPrincipalScoping(t *testing.T) {
 	if len(defList.Episodes) != 1 || defList.Episodes[0].EpisodeID != defPub.EpisodeID {
 		t.Fatalf("expected only default episode in list_episodes, got %+v", defList.Episodes)
 	}
+
+	// 3. Missing principal in context must fail closed (never escalate to admin).
+	unauthSession := connectSessionWithContext(t, srv, context.Background())
+	if res, err := unauthSession.CallTool(ctx, &mcpsdk.CallToolParams{
+		Name:      "list_podcasts",
+		Arguments: map[string]any{},
+	}); err != nil || !res.IsError {
+		t.Fatalf("expected IsError when principal is missing, got err=%v res=%+v", err, res)
+	}
+
+	// 4. Deferred enqueue (AC-2) returns QUEUED with episode_id and related-task handle.
+	application.Jobs = failingDispatcher{err: errors.New("cloud run 503")}
+	defRes, err := adminSession.CallTool(ctx, &mcpsdk.CallToolParams{
+		Name: "publish_agent_update",
+		Arguments: map[string]any{
+			"title":   "Deferred MCP Briefing",
+			"content": "Good morning. Dispatch failed transiently over MCP.",
+		},
+	})
+	if err != nil || defRes.IsError {
+		t.Fatalf("expected queued response on deferred MCP enqueue, got err=%v res=%+v", err, defRes)
+	}
+	var defOut PublishOutput
+	if err := json.Unmarshal([]byte(defRes.Content[0].(*mcpsdk.TextContent).Text), &defOut); err != nil {
+		t.Fatal(err)
+	}
+	if defOut.Status != "QUEUED" || !strings.HasPrefix(defOut.EpisodeID, "ep_") || defOut.Task == nil || defOut.Task.TaskID != defOut.EpisodeID {
+		t.Fatalf("unexpected deferred MCP publish output: %+v", defOut)
+	}
 }
+
+type failingDispatcher struct{ err error }
+
+func (d failingDispatcher) Enqueue(context.Context, string) error { return d.err }

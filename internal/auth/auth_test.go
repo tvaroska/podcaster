@@ -20,6 +20,9 @@ func TestAPIKeyMatch(t *testing.T) {
 	if APIKeyMatch("secret", "") {
 		t.Fatal("empty want must fail")
 	}
+	if APIKeyMatch("", "") {
+		t.Fatal("empty got and want must fail")
+	}
 }
 
 func TestFeedAuth(t *testing.T) {

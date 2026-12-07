@@ -28,6 +28,7 @@ type Store interface {
 	GetPodcast(ctx context.Context, id string) (*podcast.Podcast, error)
 	ListPodcasts(ctx context.Context) ([]*podcast.Podcast, error)
 	UpdatePodcast(ctx context.Context, p *podcast.Podcast) error
+	MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error)
 	GetPodcastBySubmitKey(ctx context.Context, submitKey string) (*podcast.Podcast, error)
 
 	Ping(ctx context.Context) error

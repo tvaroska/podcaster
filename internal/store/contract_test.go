@@ -128,6 +128,9 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if swapped.Status != episode.StatusProcessing {
 			t.Fatalf("expected PROCESSING, got %s", swapped.Status)
 		}
+		if swapped.ClaimedAt == nil || swapped.ClaimedAt.IsZero() {
+			t.Fatalf("expected ClaimedAt to be stamped on transition to PROCESSING, got %+v", swapped)
+		}
 
 		current, err := s.CompareAndSwapStatus(ctx, ep.ID, episode.StatusPending, episode.StatusReady)
 		if !errors.Is(err, ErrConflict) {
@@ -255,6 +258,99 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if len(alicePage2) != 1 || alicePage2[0].ID != "ep_alice_ready_1" {
 			t.Fatalf("Offset pagination mismatch: got %v", idsOf(alicePage2))
 		}
+
+		// 5. Multi-status (Statuses) and Cancelled error-prefix filtering before LIMIT.
+		extra := []*episode.Episode{
+			{ID: "ep_alice_proc", PodcastID: "alice", Title: "Alice Proc", ScriptText: "x", Status: episode.StatusProcessing, CreatedAt: base.Add(2 * time.Second)},
+			{ID: "ep_alice_canc", PodcastID: "alice", Title: "Alice Canc", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: episode.CancelledErrorPrefix + " user", CreatedAt: base.Add(2500 * time.Millisecond)},
+			{ID: "ep_alice_fail_1", PodcastID: "alice", Title: "Alice Fail 1", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: "boom 1", CreatedAt: base.Add(3 * time.Second)},
+			{ID: "ep_alice_fail_2", PodcastID: "alice", Title: "Alice Fail 2", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: "boom 2", CreatedAt: base.Add(3500 * time.Millisecond)},
+		}
+		for _, ep := range extra {
+			if err := s.Create(ctx, ep); err != nil {
+				t.Fatalf("seed %s: %v", ep.ID, err)
+			}
+		}
+		working, err := s.List(ctx, episode.ListFilter{
+			PodcastID: "alice",
+			Statuses:  []episode.Status{episode.StatusPending, episode.StatusProcessing},
+			Limit:     2,
+		})
+		if err != nil {
+			t.Fatalf("List Statuses: %v", err)
+		}
+		if len(working) != 2 || working[0].ID != "ep_alice_proc" || working[1].ID != "ep_alice_pend" {
+			t.Fatalf("Statuses working filter mismatch: got %v", idsOf(working))
+		}
+		wantCanc := true
+		cancOnly, err := s.List(ctx, episode.ListFilter{
+			PodcastID: "alice",
+			Status:    episode.StatusFailed,
+			Cancelled: &wantCanc,
+			Limit:     1,
+		})
+		if err != nil {
+			t.Fatalf("List Cancelled=true: %v", err)
+		}
+		if len(cancOnly) != 1 || cancOnly[0].ID != "ep_alice_canc" {
+			t.Fatalf("Cancelled=true behind newer failed mismatch: got %v", idsOf(cancOnly))
+		}
+		wantFail := false
+		failOnly, err := s.List(ctx, episode.ListFilter{
+			PodcastID: "alice",
+			Status:    episode.StatusFailed,
+			Cancelled: &wantFail,
+			Limit:     10,
+		})
+		if err != nil {
+			t.Fatalf("List Cancelled=false: %v", err)
+		}
+		if len(failOnly) != 2 || failOnly[0].ID != "ep_alice_fail_2" || failOnly[1].ID != "ep_alice_fail_1" {
+			t.Fatalf("Cancelled=false filter mismatch: got %v", idsOf(failOnly))
+		}
+	})
+
+	t.Run("MutatePodcastAtomicAndRollback", func(t *testing.T) {
+		ctx := context.Background()
+		s := newStore(t)
+
+		base := time.Date(2026, 8, 2, 7, 0, 0, 0, time.UTC)
+		show := &podcast.Podcast{
+			ID: "mutshow", Title: "Orig", Username: "mutshow",
+			Password: "pw-initial", Token: "tok-initial", SubmitKey: "sk-initial",
+			CreatedAt: base,
+		}
+		if err := s.CreatePodcast(ctx, show); err != nil {
+			t.Fatal(err)
+		}
+		updated, err := s.MutatePodcast(ctx, "mutshow", func(p *podcast.Podcast) error {
+			p.Title = "Updated"
+			p.CreatedAt = time.Time{}
+			return nil
+		})
+		if err != nil {
+			t.Fatalf("MutatePodcast commit: %v", err)
+		}
+		if updated.Title != "Updated" || updated.Password != "pw-initial" || !updated.CreatedAt.Equal(base) {
+			t.Fatalf("MutatePodcast result mismatch: %+v", updated)
+		}
+		snap, err := s.MutatePodcast(ctx, "mutshow", func(p *podcast.Podcast) error {
+			p.Title = "Aborted"
+			return ErrConflict
+		})
+		if !errors.Is(err, ErrConflict) {
+			t.Fatalf("expected ErrConflict, got %v", err)
+		}
+		if snap == nil || snap.Title != "Updated" {
+			t.Fatalf("expected pre-mutation snapshot on abort, got %+v", snap)
+		}
+		reloaded, err := s.GetPodcast(ctx, "mutshow")
+		if err != nil || reloaded.Title != "Updated" {
+			t.Fatalf("aborted MutatePodcast leaked write: %+v err=%v", reloaded, err)
+		}
+		if _, err := s.MutatePodcast(ctx, "missing", func(p *podcast.Podcast) error { return nil }); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("missing MutatePodcast: got %v, want ErrNotFound", err)
+		}
 	})
 
 	t.Run("PodcastCRUDAndSubmitKeyLookup", func(t *testing.T) {
@@ -358,5 +454,51 @@ func TestFirestoreEmulatorStoreContract(t *testing.T) {
 		}
 		t.Cleanup(func() { _ = s.Close() })
 		return s
+	})
+
+	// AC-11: Pin Firestore equality behaviour on a raw legacy document missing podcast_id.
+	// Production sites-470716 was audited at 0/53 missing docs; Update backfills explicit "".
+	t.Run("LegacyMissingPodcastIDDocument", func(t *testing.T) {
+		ctx := context.Background()
+		project := fmt.Sprintf("podcaster-legacy-%d", time.Now().UnixNano())
+		s, err := OpenFirestore(ctx, project)
+		if err != nil {
+			t.Fatalf("OpenFirestore(%s): %v", project, err)
+		}
+		t.Cleanup(func() { _ = s.Close() })
+
+		now := time.Now().UTC().Truncate(time.Millisecond)
+		if _, err := s.col().Doc("ep_legacy_no_pid").Create(ctx, map[string]any{
+			"id":          "ep_legacy_no_pid",
+			"title":       "Legacy",
+			"script_text": "Old doc without podcast_id",
+			"status":      string(episode.StatusReady),
+			"created_at":  now,
+		}); err != nil {
+			t.Fatalf("seed raw legacy doc: %v", err)
+		}
+
+		got, err := s.Get(ctx, "ep_legacy_no_pid")
+		if err != nil || got.PodcastID != "" {
+			t.Fatalf("Get legacy doc: got=%+v err=%v", got, err)
+		}
+		before, err := s.List(ctx, episode.ListFilter{OnlyDefault: true, Limit: 10})
+		if err != nil {
+			t.Fatalf("List OnlyDefault before backfill: %v", err)
+		}
+		if len(before) != 0 {
+			t.Fatalf("expected Firestore equality filter to skip doc missing podcast_id, got %v", idsOf(before))
+		}
+		// Backfilling via Update writes explicit podcast_id: "" so OnlyDefault includes it.
+		if err := s.Update(ctx, got); err != nil {
+			t.Fatalf("Update legacy doc backfill: %v", err)
+		}
+		after, err := s.List(ctx, episode.ListFilter{OnlyDefault: true, Limit: 10})
+		if err != nil {
+			t.Fatalf("List OnlyDefault after backfill: %v", err)
+		}
+		if len(after) != 1 || after[0].ID != "ep_legacy_no_pid" {
+			t.Fatalf("expected backfilled legacy doc in OnlyDefault list, got %v", idsOf(after))
+		}
 	})
 }

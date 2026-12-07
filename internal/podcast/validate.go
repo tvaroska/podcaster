@@ -5,10 +5,18 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/tvaroska/podcaster/internal/cover"
 	"github.com/tvaroska/podcaster/internal/episode"
+)
+
+const (
+	// MinListenerSecretLength is the minimum rune length for custom listener passwords and feed tokens.
+	MinListenerSecretLength = 8
+	// MaxListenerSecretLength is the maximum rune length for custom listener passwords and feed tokens.
+	MaxListenerSecretLength = 256
 )
 
 var slugRe = regexp.MustCompile(`^[a-z][a-z0-9-]{1,31}$`)
@@ -36,6 +44,40 @@ func validateImageURL(raw string) error {
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return &episode.ValidationError{Field: "image_url", Message: "image_url must be a valid http:// or https:// URL"}
+	}
+	return nil
+}
+
+func validateListenerSecret(field, raw string) error {
+	if !utf8.ValidString(raw) {
+		return &episode.ValidationError{Field: field, Message: field + " must be valid UTF-8"}
+	}
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return nil
+	}
+	n := utf8.RuneCountInString(s)
+	if n < MinListenerSecretLength || n > MaxListenerSecretLength {
+		return &episode.ValidationError{
+			Field:   field,
+			Message: fmt.Sprintf("%s must be between %d and %d characters", field, MinListenerSecretLength, MaxListenerSecretLength),
+		}
+	}
+	for _, r := range s {
+		if unicode.IsSpace(r) || r < 0x20 || r == 0x7f {
+			return &episode.ValidationError{Field: field, Message: field + " must not contain whitespace or control characters"}
+		}
+	}
+	return nil
+}
+
+// ValidateRotate checks custom listener secrets in a credential rotation payload.
+func ValidateRotate(opts RotateOptions) error {
+	if err := validateListenerSecret("password", opts.Password); err != nil {
+		return err
+	}
+	if err := validateListenerSecret("token", opts.Token); err != nil {
+		return err
 	}
 	return nil
 }
@@ -75,6 +117,12 @@ func ValidateCreate(in CreateInput) error {
 		if err := validateImageURL(in.ImageURL); err != nil {
 			return err
 		}
+	}
+	if err := validateListenerSecret("password", in.Password); err != nil {
+		return err
+	}
+	if err := validateListenerSecret("token", in.Token); err != nil {
+		return err
 	}
 	return nil
 }

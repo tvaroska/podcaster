@@ -181,17 +181,34 @@ func TestPartialLocalEnvPopulatesFeedCreds(t *testing.T) {
 }
 
 func TestPodcasterDevDoesNotPopulateCloudBackend(t *testing.T) {
-	t.Setenv("AGENT_API_KEY", "")
-	t.Setenv("FEED_USERNAME", "")
-	t.Setenv("FEED_PASSWORD", "")
-	t.Setenv("STORE_BACKEND", "firestore")
-	t.Setenv("STORAGE_BACKEND", "local")
-	t.Setenv("JOB_BACKEND", "local")
-	t.Setenv("GCP_PROJECT", "demo")
-	t.Setenv("PODCASTER_DEV", "1")
+	cases := []struct {
+		name    string
+		store   string
+		storage string
+		job     string
+	}{
+		{name: "firestore store", store: BackendFirestore, storage: BackendLocal, job: BackendLocal},
+		{name: "gcs storage", store: BackendSQLite, storage: BackendGCS, job: BackendLocal},
+		{name: "cloudrun job", store: BackendSQLite, storage: BackendLocal, job: BackendCloudRun},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("AGENT_API_KEY", "")
+			t.Setenv("FEED_USERNAME", "")
+			t.Setenv("FEED_PASSWORD", "")
+			t.Setenv("FEED_TOKEN", "")
+			t.Setenv("STORE_BACKEND", tc.store)
+			t.Setenv("STORAGE_BACKEND", tc.storage)
+			t.Setenv("JOB_BACKEND", tc.job)
+			t.Setenv("GCP_PROJECT", "demo")
+			t.Setenv("GCS_BUCKET", "bucket")
+			t.Setenv("CLOUD_RUN_JOB_NAME", "worker")
+			t.Setenv("PODCASTER_DEV", "1")
 
-	if _, err := FromEnv(); err == nil {
-		t.Fatal("expected error when PODCASTER_DEV=1 with STORE_BACKEND=firestore and missing credentials")
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("expected error when PODCASTER_DEV=1 with %s and missing credentials", tc.name)
+			}
+		})
 	}
 }
 

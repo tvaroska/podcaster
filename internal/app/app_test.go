@@ -678,3 +678,263 @@ func TestOpenEnginePhoneticsOverlayAndCancelEpisode(t *testing.T) {
 		t.Fatalf("expected ErrNotFound cancelling missing episode, got %v", err)
 	}
 }
+
+func TestCreateEpisodeEnqueueFailureReturnsEpisode(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "deferred.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	disp := &spyDispatcher{err: errors.New("cloud run unavailable")}
+	a := &App{
+		Cfg: &config.Config{
+			JobBackend:       config.BackendCloudRun,
+			WorkerTimeout:    30 * time.Minute,
+			DefaultVoice:     config.DefaultVoice,
+			MinContentLength: 5,
+			MaxContentLength: 1000,
+			MaxTitleLength:   100,
+		},
+		Store: st,
+		Jobs:  disp,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	ep, err := a.CreateEpisode(ctx, episode.CreateInput{
+		Title:   "Deferred Episode",
+		Content: "Good morning. This episode failed immediate dispatch.",
+	})
+	var de *DeferredEnqueueError
+	if !errors.As(err, &de) {
+		t.Fatalf("expected DeferredEnqueueError, got %T: %v", err, err)
+	}
+	if ep == nil || ep.ID == "" || de.EpisodeID != ep.ID {
+		t.Fatalf("expected persisted episode with matching ID, got ep=%+v de=%+v", ep, de)
+	}
+	if ep.Status != episode.StatusPending {
+		t.Fatalf("expected PENDING status, got %s", ep.Status)
+	}
+
+	// Reconcile immediately re-enqueues deferred PENDING rows and clears ErrorMessage.
+	disp.err = nil
+	if err := a.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+	if len(disp.enqueued) != 1 || disp.enqueued[0] != ep.ID {
+		t.Fatalf("expected deferred episode re-enqueued, got %v", disp.enqueued)
+	}
+	reloaded, err := st.Get(ctx, ep.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.ErrorMessage != "" {
+		t.Fatalf("expected deferred enqueue ErrorMessage cleared, got %q", reloaded.ErrorMessage)
+	}
+}
+
+func TestReconcileKeepsInFlightJob(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "inflight.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	recentClaim := now.Add(-20 * time.Minute) // inside (1+1)*15m = 30m window
+	staleClaim := now.Add(-35 * time.Minute)  // outside (1+1)*15m = 30m window
+
+	// CreatedAt is 50m ago (would be considered stale by the old CreatedAt check),
+	// but a retry/re-dispatch claimed it 20m ago within the (maxRetries+1)*timeout window.
+	inFlight := &episode.Episode{
+		ID:         "ep_inflight_retry",
+		Title:      "In Flight Retry",
+		ScriptText: "Still running.",
+		Status:     episode.StatusProcessing,
+		CreatedAt:  now.Add(-50 * time.Minute),
+		ClaimedAt:  &recentClaim,
+	}
+	trulyStale := &episode.Episode{
+		ID:         "ep_truly_stale",
+		Title:      "Truly Stale",
+		ScriptText: "Crashed past retries.",
+		Status:     episode.StatusProcessing,
+		CreatedAt:  now.Add(-60 * time.Minute),
+		ClaimedAt:  &staleClaim,
+	}
+	for _, ep := range []*episode.Episode{inFlight, trulyStale} {
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	disp := &spyDispatcher{}
+	a := &App{
+		Cfg: &config.Config{
+			JobBackend:       config.BackendCloudRun,
+			WorkerTimeout:    15 * time.Minute,
+			WorkerMaxRetries: 1,
+		},
+		Store: st,
+		Jobs:  disp,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	if err := a.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile: %v", err)
+	}
+
+	gotInFlight, _ := st.Get(ctx, inFlight.ID)
+	if gotInFlight.Status != episode.StatusProcessing {
+		t.Fatalf("in-flight retry was reset to %s", gotInFlight.Status)
+	}
+	gotStale, _ := st.Get(ctx, trulyStale.ID)
+	if gotStale.Status != episode.StatusPending {
+		t.Fatalf("truly stale episode stayed %s, want PENDING", gotStale.Status)
+	}
+	if len(disp.enqueued) != 1 || disp.enqueued[0] != trulyStale.ID {
+		t.Fatalf("expected only %s re-enqueued, got %v", trulyStale.ID, disp.enqueued)
+	}
+	// A second immediate Reconcile tick must NOT re-dispatch trulyStale again within WorkerTimeout.
+	if err := a.Reconcile(ctx); err != nil {
+		t.Fatalf("second Reconcile: %v", err)
+	}
+	if len(disp.enqueued) != 1 {
+		t.Fatalf("second Reconcile double-dispatched episode: %v", disp.enqueued)
+	}
+}
+
+func TestRotatePasswordInvalidatesOldPasswordToken(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "rotate_alias.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := &App{
+		Cfg:   &config.Config{PodcastAuthor: "Podcaster", PodcastDescription: "Desc"},
+		Store: st,
+		Jobs:  &spyDispatcher{},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// 1. New show with custom password and omitted token must generate an independent token.
+	show, err := a.CreatePodcast(ctx, podcast.CreateInput{
+		ID:       "alice",
+		Title:    "Alice",
+		Password: "initial-password-1",
+	})
+	if err != nil {
+		t.Fatalf("CreatePodcast: %v", err)
+	}
+	if show.Token == "" || show.Token == show.Password {
+		t.Fatalf("token must not alias password on create: pass=%q tok=%q", show.Password, show.Token)
+	}
+
+	// 2. Legacy show whose stored token == password: password-only rotate must also rotate token.
+	legacy := &podcast.Podcast{
+		ID:        "legacy",
+		Title:     "Legacy",
+		Username:  "legacy",
+		Password:  "legacy-pass-123",
+		Token:     "legacy-pass-123",
+		SubmitKey: "sk_legacy_123",
+		CreatedAt: time.Now().UTC(),
+	}
+	if err := st.CreatePodcast(ctx, legacy); err != nil {
+		t.Fatal(err)
+	}
+	rotated, err := a.RotatePodcastCredentials(ctx, "legacy", podcast.RotateOptions{
+		Password: "new-password-456",
+	})
+	if err != nil {
+		t.Fatalf("RotatePodcastCredentials: %v", err)
+	}
+	if rotated.Password != "new-password-456" {
+		t.Fatalf("password=%q, want new-password-456", rotated.Password)
+	}
+	if rotated.Token == "legacy-pass-123" || rotated.Token == "" {
+		t.Fatalf("legacy aliased token was not invalidated on password rotation: tok=%q", rotated.Token)
+	}
+}
+
+type hookPutStorage struct {
+	storage.Storage
+	onPut func(key string)
+}
+
+func (s *hookPutStorage) Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error {
+	if err := s.Storage.Put(ctx, key, r, size, contentType); err != nil {
+		return err
+	}
+	if s.onPut != nil {
+		s.onPut(key)
+	}
+	return nil
+}
+
+func TestPodcastPatchKeepsConcurrentRotation(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "concurrent_patch.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	localBlob, err := storage.OpenLocal(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var rotated *podcast.Podcast
+	var rotErr error
+	hooked := &hookPutStorage{Storage: localBlob}
+	a := &App{
+		Cfg:     &config.Config{PublicBaseURL: "http://podcast.example.com"},
+		Store:   st,
+		Storage: hooked,
+		Jobs:    &spyDispatcher{},
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	orig, err := a.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice v1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate an overlapping RotatePodcastCredentials occurring while UpdatePodcast uploads cover bytes.
+	hooked.onPut = func(string) {
+		rotated, rotErr = a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{
+			RotateListener:  true,
+			RotateSubmitKey: true,
+		})
+	}
+
+	_, uri := makeTestPNG(t, color.RGBA{R: 10, G: 20, B: 240, A: 255})
+	newTitle := "Alice v2"
+	patched, err := a.UpdatePodcast(ctx, "alice", podcast.UpdateInput{
+		Title:    &newTitle,
+		ImageURL: &uri,
+	})
+	if err != nil {
+		t.Fatalf("UpdatePodcast: %v", err)
+	}
+	if rotErr != nil {
+		t.Fatalf("concurrent RotatePodcastCredentials: %v", rotErr)
+	}
+
+	got, err := st.GetPodcast(ctx, "alice")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Title != "Alice v2" || patched.ImageURL != "http://podcast.example.com/p/alice/cover.png" {
+		t.Fatalf("PATCH metadata lost: %+v", got)
+	}
+	if got.Password != rotated.Password || got.Token != rotated.Token || got.SubmitKey != rotated.SubmitKey {
+		t.Fatalf("PATCH reverted concurrent rotation: got=(%q,%q,%q) want=(%q,%q,%q) orig=(%q,%q,%q)",
+			got.Password, got.Token, got.SubmitKey,
+			rotated.Password, rotated.Token, rotated.SubmitKey,
+			orig.Password, orig.Token, orig.SubmitKey)
+	}
+}

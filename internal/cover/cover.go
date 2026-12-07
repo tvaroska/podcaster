@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"image"
 	"image/color"
+	"image/draw"
 	"image/png"
 	"net/http"
 	"os"
@@ -99,33 +100,26 @@ func Load(path string) ([]byte, error) {
 // Generate produces a simple branded 1400×1400 PNG suitable as an iTunes artwork.
 func Generate() []byte {
 	const size = 1400
-	img := image.NewRGBA(image.Rect(0, 0, size, size))
 	bg := color.RGBA{R: 18, G: 18, B: 28, A: 255}
-	accent := color.RGBA{R: 88, G: 166, B: 255, A: 255}
 	inner := color.RGBA{R: 32, G: 36, B: 52, A: 255}
-	for y := 0; y < size; y++ {
-		for x := 0; x < size; x++ {
-			img.Set(x, y, bg)
-		}
-	}
+	accent := color.RGBA{R: 88, G: 166, B: 255, A: 255}
+	palette := color.Palette{bg, inner, accent}
+	img := image.NewPaletted(image.Rect(0, 0, size, size), palette)
+	// Index 0 (bg) is the zero-initialized backing slice; fill inner rectangle with index 1.
 	margin := 80
-	for y := margin; y < size-margin; y++ {
-		for x := margin; x < size-margin; x++ {
-			img.Set(x, y, inner)
-		}
-	}
+	draw.Draw(img, image.Rect(margin, margin, size-margin, size-margin), image.NewUniform(inner), image.Point{}, draw.Src)
 	// Concentric rings as a speaker/waveform motif.
 	cx, cy := size/2, size/2
 	radii := []int{80, 160, 240, 320}
 	for _, r := range radii {
-		drawCircle(img, cx, cy, r, 18, accent)
+		drawCircle(img, cx, cy, r, 18, 2)
 	}
 	var buf bytes.Buffer
-	_ = png.Encode(&buf, img)
+	_ = (&png.Encoder{CompressionLevel: png.BestSpeed}).Encode(&buf, img)
 	return buf.Bytes()
 }
 
-func drawCircle(img *image.RGBA, cx, cy, r, thickness int, c color.RGBA) {
+func drawCircle(img *image.Paletted, cx, cy, r, thickness int, colorIndex uint8) {
 	r2 := r * r
 	inner := r - thickness
 	if inner < 0 {
@@ -153,7 +147,7 @@ func drawCircle(img *image.RGBA, cx, cy, r, thickness int, c color.RGBA) {
 			dx := x - cx
 			d := dx*dx + dy*dy
 			if d <= r2 && d >= inner2 {
-				img.Set(x, y, c)
+				img.SetColorIndex(x, y, colorIndex)
 			}
 		}
 	}

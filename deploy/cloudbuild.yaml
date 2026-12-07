@@ -115,6 +115,21 @@ steps:
         WORKER_UID="$$(docker run --rm --entrypoint id podcaster-worker:ci -u)"
         test "$${WORKER_UID}" = "65532"
         docker run --rm --entrypoint test podcaster-worker:ci -x /opt/sherpa-onnx/bin/sherpa-onnx-offline-tts
+        echo "Verifying AC-8: sherpa-onnx treats text starting with '--' as positional after '--'..."
+        docker run --rm --entrypoint sh podcaster-worker:ci -c '
+          /opt/sherpa-onnx/bin/sherpa-onnx-offline-tts \
+            --kokoro-model=/opt/kokoro/kokoro-multi-lang-v1_0/model.onnx \
+            --kokoro-voices=/opt/kokoro/kokoro-multi-lang-v1_0/voices.bin \
+            --kokoro-tokens=/opt/kokoro/kokoro-multi-lang-v1_0/tokens.txt \
+            --kokoro-data-dir=/opt/kokoro/kokoro-multi-lang-v1_0/espeak-ng-data \
+            --kokoro-dict-dir=/opt/kokoro/kokoro-multi-lang-v1_0/dict \
+            --kokoro-lexicon=/opt/kokoro/kokoro-multi-lang-v1_0/lexicon-us-en.txt,/opt/kokoro/kokoro-multi-lang-v1_0/lexicon-zh.txt \
+            --tts-max-num-sentences=1 \
+            --num-threads=2 \
+            --sid=3 \
+            --output-filename=/tmp/dash-check.wav \
+            -- "--help me" && test -s /tmp/dash-check.wav
+        '
 
         echo "Starting container-to-container ingest -> Kokoro worker -> RSS/MCP E2E smoke..."
         docker volume create podcaster-e2e-data >/dev/null
@@ -122,16 +137,15 @@ steps:
         docker run --rm --user 0 -v podcaster-e2e-data:/data --entrypoint sh podcaster-worker:ci \
           -c "chown -R 65532:65532 /data && chmod 0775 /data"
 
-        # Server runs with an unavailable piper binary so ingest persists the episode cleanly
-        # without mocking synthesis, allowing podcaster-worker:ci to synthesize it with Kokoro-82M.
+        # Server runs with JOB_BACKEND=noop so ingest persists a PENDING (public QUEUED) episode
+        # without processing in-process, allowing podcaster-worker:ci to claim PENDING directly.
         docker run -d --name podcaster-smoke \
           -v podcaster-e2e-data:/data \
           -e SQLITE_PATH=/data/podcaster.db \
           -e LOCAL_DATA_DIR=/data \
           -e PUBLIC_BASE_URL=http://127.0.0.1:8080 \
-          -e TTS_ENGINE=piper \
-          -e PIPER_BIN=/nonexistent-piper \
-          -e PIPER_MODEL=/nonexistent.onnx \
+          -e JOB_BACKEND=noop \
+          -e TTS_ENGINE=mock \
           -e AGENT_API_KEY=e2e-agent-key \
           -e FEED_USERNAME=e2euser \
           -e FEED_PASSWORD=e2epass \
@@ -165,18 +179,12 @@ steps:
         test -n "$${EP_ID}"
         echo "Ingested episode_id=$${EP_ID}"
 
-        # Wait for the server's in-process worker to exit fast on /nonexistent-piper (FAILED)
-        # before launching the real Kokoro worker container.
-        for i in $$(seq 1 20); do
-          STATUS_BODY="$$(smoke_curl -fsS -H 'Authorization: Bearer e2e-agent-key' "http://127.0.0.1:8080/v1/episodes/$${EP_ID}")"
-          if printf '%s' "$${STATUS_BODY}" | grep -q '"status":"FAILED"'; then
-            break
-          fi
-          sleep 0.5
-        done
+        QUEUED_BODY="$$(smoke_curl -fsS -H 'Authorization: Bearer e2e-agent-key' "http://127.0.0.1:8080/v1/episodes/$${EP_ID}")"
+        echo "Pre-worker episode JSON: $${QUEUED_BODY}"
+        printf '%s' "$${QUEUED_BODY}" | grep -q '"status":"QUEUED"'
 
         echo "Running podcaster-worker:ci (Kokoro-82M + ffmpeg) for $${EP_ID}..."
-        docker run --rm \
+        WORKER_LOG="$$(docker run --rm \
           -v podcaster-e2e-data:/data \
           -e SQLITE_PATH=/data/podcaster.db \
           -e LOCAL_DATA_DIR=/data \
@@ -185,7 +193,9 @@ steps:
           -e FEED_USERNAME=e2euser \
           -e FEED_PASSWORD=e2epass \
           -e FEED_TOKEN=e2etoken \
-          podcaster-worker:ci
+          podcaster-worker:ci 2>&1)"
+        printf '%s\n' "$${WORKER_LOG}"
+        printf '%s' "$${WORKER_LOG}" | grep -q 'claimed PENDING episode'
 
         FINAL_EP="$$(smoke_curl -fsS -H 'Authorization: Bearer e2e-agent-key' "http://127.0.0.1:8080/v1/episodes/$${EP_ID}")"
         echo "Final episode JSON: $${FINAL_EP}"

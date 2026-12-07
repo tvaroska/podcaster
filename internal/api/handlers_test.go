@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"encoding/xml"
+	"errors"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -15,12 +17,14 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	mcpsdk "github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/tvaroska/podcaster/internal/app"
+	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/config"
 	"github.com/tvaroska/podcaster/internal/cover"
 	"github.com/tvaroska/podcaster/internal/episode"
@@ -29,6 +33,18 @@ import (
 	"github.com/tvaroska/podcaster/internal/storage"
 	"github.com/tvaroska/podcaster/internal/store"
 )
+
+var (
+	testCoverOnce  sync.Once
+	testCoverBytes []byte
+)
+
+func sharedTestCover() []byte {
+	testCoverOnce.Do(func() {
+		testCoverBytes = cover.Generate()
+	})
+	return testCoverBytes
+}
 
 func testApp(t *testing.T) (*app.App, *config.Config, http.Handler) {
 	t.Helper()
@@ -66,7 +82,7 @@ func testApp(t *testing.T) (*app.App, *config.Config, http.Handler) {
 	h := &Handler{
 		App:   application,
 		Cfg:   cfg,
-		Cover: cover.Generate(),
+		Cover: sharedTestCover(),
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 		MCP:   mcpserver.HTTPHandler(mcpserver.NewServer(application)),
 	}
@@ -202,7 +218,8 @@ func TestMCPPublishTool(t *testing.T) {
 	server := mcpserver.NewServer(application)
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test", Version: "v0.0.1"}, nil)
 	t1, t2 := mcpsdk.NewInMemoryTransports()
-	if _, err := server.Connect(context.Background(), t1, nil); err != nil {
+	adminCtx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleAdmin})
+	if _, err := server.Connect(adminCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
 	session, err := client.Connect(context.Background(), t2, nil)
@@ -260,7 +277,7 @@ func TestParseAudioFile(t *testing.T) {
 }
 
 func TestCoverGenerate(t *testing.T) {
-	b := cover.Generate()
+	b := sharedTestCover()
 	if len(b) < 100 || !bytes.Equal(b[:8], []byte{137, 80, 78, 71, 13, 10, 26, 10}) {
 		t.Fatalf("not a png (%d bytes)", len(b))
 	}
@@ -730,6 +747,20 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 	}
 	if rr := callWithKey("default-submit-key", http.MethodGet, "/v1/episodes/"+aliceEp2.EpisodeID, ""); rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when default-submit-key gets alice episode, got %d", rr.Code)
+	}
+	// Default submitter listing /v1/episodes must see only default-feed episodes (SG-7).
+	defListRR := callWithKey("default-submit-key", http.MethodGet, "/v1/episodes", "")
+	if defListRR.Code != http.StatusOK {
+		t.Fatalf("default-submit-key list episodes: %d %s", defListRR.Code, defListRR.Body.String())
+	}
+	var defListed struct {
+		Episodes []map[string]any `json:"episodes"`
+	}
+	if err := json.Unmarshal(defListRR.Body.Bytes(), &defListed); err != nil {
+		t.Fatal(err)
+	}
+	if len(defListed.Episodes) != 1 || defListed.Episodes[0]["episode_id"] != defEp.EpisodeID {
+		t.Fatalf("default-submit-key list leaked per-show episodes: %+v", defListed.Episodes)
 	}
 
 	// 5. Per-user submit_key CANNOT read RSS feed (/p/alice/podcast.xml)
@@ -1266,5 +1297,345 @@ func TestPodcastXMLPreservesRequestOrderWhenWorkersFinishOutOfOrder(t *testing.T
 	}
 	if doc.Channel.LastBuildDate != p2.Format(time.RFC1123Z) {
 		t.Fatalf("lastBuildDate = %q, want %q", doc.Channel.LastBuildDate, p2.Format(time.RFC1123Z))
+	}
+}
+
+func TestFeedListsEveryReadyEpisode(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+	ctx := context.Background()
+
+	show, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice Archive"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 105
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < total; i++ {
+		ts := base.Add(time.Duration(i) * time.Minute)
+		ep := &episode.Episode{
+			ID:          fmt.Sprintf("ep_feed_%03d", i),
+			PodcastID:   "alice",
+			Title:       fmt.Sprintf("Episode %03d", i),
+			ScriptText:  "Hello.",
+			Status:      episode.StatusReady,
+			AudioURI:    fmt.Sprintf("audio/ep_feed_%03d.mp3", i),
+			ContentType: "audio/mpeg",
+			CreatedAt:   ts,
+			PublishedAt: &ts,
+		}
+		if err := application.Store.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+show.Token, nil))
+	if rr.Code != http.StatusOK {
+		t.Fatalf("feed status %d: %s", rr.Code, rr.Body.String())
+	}
+	var doc struct {
+		Channel struct {
+			Items []struct {
+				GUID string `xml:"guid"`
+			} `xml:"item"`
+		} `xml:"channel"`
+	}
+	if err := xml.Unmarshal(rr.Body.Bytes(), &doc); err != nil {
+		t.Fatalf("xml.Unmarshal: %v", err)
+	}
+	if len(doc.Channel.Items) != total {
+		t.Fatalf("feed returned %d items, want %d", len(doc.Channel.Items), total)
+	}
+	if doc.Channel.Items[0].GUID != "ep_feed_104" || doc.Channel.Items[total-1].GUID != "ep_feed_000" {
+		t.Fatalf("unexpected feed ends: first=%s last=%s", doc.Channel.Items[0].GUID, doc.Channel.Items[total-1].GUID)
+	}
+}
+
+type errorOpenStorage struct {
+	storage.Storage
+	openErr error
+}
+
+func (s *errorOpenStorage) Open(ctx context.Context, key string) (storage.Object, error) {
+	if s.openErr != nil {
+		return nil, s.openErr
+	}
+	return s.Storage.Open(ctx, key)
+}
+
+func TestCoverStorageErrorIsNot200(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+	ctx := context.Background()
+
+	if _, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"}); err != nil {
+		t.Fatal(err)
+	}
+	ep := &episode.Episode{ID: "ep_cov_err", PodcastID: "alice", Title: "Ep", ScriptText: "x", Status: episode.StatusReady, CreatedAt: time.Now().UTC()}
+	if err := application.Store.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	orig := application.Storage
+	defer func() { application.Storage = orig }()
+
+	// Missing object (ErrNotFound) still falls back to built-in default cover (200).
+	application.Storage = &errorOpenStorage{Storage: orig, openErr: storage.ErrNotFound}
+	for _, path := range []string{"/p/alice/cover.png", "/p/alice/episodes/ep_cov_err/cover.png"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusOK {
+			t.Fatalf("%s on ErrNotFound: got %d, want 200", path, rr.Code)
+		}
+	}
+
+	// Non-NotFound storage error must return 503 with Cache-Control: no-store.
+	application.Storage = &errorOpenStorage{Storage: orig, openErr: errors.New("gcs backend timeout")}
+	for _, path := range []string{"/p/alice/cover.png", "/p/alice/episodes/ep_cov_err/cover.png"} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusServiceUnavailable {
+			t.Fatalf("%s on storage error: got %d, want 503", path, rr.Code)
+		}
+		if cc := rr.Header().Get("Cache-Control"); cc != "no-store" {
+			t.Fatalf("%s on storage error: Cache-Control=%q, want no-store", path, cc)
+		}
+	}
+}
+
+type trackingCoverObject struct {
+	*bytes.Reader
+	meta      storage.ObjectMeta
+	bytesRead int64
+}
+
+func (o *trackingCoverObject) Read(p []byte) (int, error) {
+	n, err := o.Reader.Read(p)
+	o.bytesRead += int64(n)
+	return n, err
+}
+
+func (o *trackingCoverObject) Close() error             { return nil }
+func (o *trackingCoverObject) Stat() storage.ObjectMeta { return o.meta }
+
+type trackingCoverStorage struct {
+	storage.Storage
+	data []byte
+	last *trackingCoverObject
+}
+
+func (s *trackingCoverStorage) Open(_ context.Context, key string) (storage.Object, error) {
+	o := &trackingCoverObject{
+		Reader: bytes.NewReader(s.data),
+		meta: storage.ObjectMeta{
+			Key:          key,
+			Size:         int64(len(s.data)),
+			ContentType:  "image/png",
+			LastModified: time.Date(2026, 6, 1, 0, 0, 0, 0, time.UTC),
+		},
+	}
+	s.last = o
+	return o, nil
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlineSet bool
+}
+
+func (d *deadlineRecorder) SetWriteDeadline(t time.Time) error {
+	d.deadlineSet = !t.IsZero()
+	return nil
+}
+
+func TestCoverRequestDoesNotBufferObject(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+	big := make([]byte, 2<<20) // 2 MiB synthetic PNG body
+	copy(big, []byte{137, 80, 78, 71, 13, 10, 26, 10})
+	ts := &trackingCoverStorage{Storage: application.Storage, data: big}
+	application.Storage = ts
+
+	// HEAD must not read object bytes at all and must set write deadline.
+	headRW := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	h.ServeHTTP(headRW, httptest.NewRequest(http.MethodHead, "/p/alice/cover.png", nil))
+	if headRW.Code != http.StatusOK {
+		t.Fatalf("HEAD cover status=%d", headRW.Code)
+	}
+	if ts.last == nil || ts.last.bytesRead != 0 {
+		t.Fatalf("expected HEAD to read 0 bytes, read %d", ts.last.bytesRead)
+	}
+	if !headRW.deadlineSet {
+		t.Fatal("expected write deadline to be set on cover route")
+	}
+
+	// Range GET must stream only the requested window, not buffer the full 2 MiB object.
+	rangeRW := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	req := httptest.NewRequest(http.MethodGet, "/p/alice/cover.png", nil)
+	req.Header.Set("Range", "bytes=0-127")
+	h.ServeHTTP(rangeRW, req)
+	if rangeRW.Code != http.StatusPartialContent || rangeRW.Body.Len() != 128 {
+		t.Fatalf("Range cover status=%d len=%d", rangeRW.Code, rangeRW.Body.Len())
+	}
+	if ts.last.bytesRead > 1024 {
+		t.Fatalf("expected streaming range read (<=1024 bytes), got %d bytes", ts.last.bytesRead)
+	}
+	if !rangeRW.deadlineSet {
+		t.Fatal("expected write deadline to be set on Range cover route")
+	}
+}
+
+type errDispatcher struct{ err error }
+
+func (d errDispatcher) Enqueue(context.Context, string) error { return d.err }
+
+func TestDeferredEnqueueAndListenerSecretValidationHTTP(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+
+	// AC-2 over REST: enqueue error returns 202 with episode_id and deferred=true.
+	application.Jobs = errDispatcher{err: errors.New("quota exceeded")}
+	req := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(`{"title":"Deferred HTTP","content":"Good morning. Deferred enqueue check."}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer secret-key")
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, req)
+	if rr.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 on deferred enqueue, got %d %s", rr.Code, rr.Body.String())
+	}
+	var created map[string]any
+	if err := json.Unmarshal(rr.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if id, _ := created["episode_id"].(string); !strings.HasPrefix(id, "ep_") || created["deferred"] != true {
+		t.Fatalf("unexpected deferred response: %+v", created)
+	}
+
+	// SG-13 over REST: short custom password/token rejected with 422.
+	badCreate := httptest.NewRequest(http.MethodPost, "/v1/podcasts", strings.NewReader(`{"id":"weak","title":"Weak","password":"a"}`))
+	badCreate.Header.Set("Content-Type", "application/json")
+	badCreate.Header.Set("Authorization", "Bearer secret-key")
+	badRR := httptest.NewRecorder()
+	h.ServeHTTP(badRR, badCreate)
+	if badRR.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on weak password, got %d %s", badRR.Code, badRR.Body.String())
+	}
+
+	// AC-3 over REST: password rotation rejects old password both via Basic and ?token=.
+	okCreate := httptest.NewRequest(http.MethodPost, "/v1/podcasts", strings.NewReader(`{"id":"alice","title":"Alice","password":"old-password-123"}`))
+	okCreate.Header.Set("Content-Type", "application/json")
+	okCreate.Header.Set("Authorization", "Bearer secret-key")
+	okRR := httptest.NewRecorder()
+	h.ServeHTTP(okRR, okCreate)
+	if okRR.Code != http.StatusCreated {
+		t.Fatalf("create alice: %d %s", okRR.Code, okRR.Body.String())
+	}
+	rotBad := httptest.NewRequest(http.MethodPost, "/v1/podcasts/alice/rotate", strings.NewReader(`{"token":"x"}`))
+	rotBad.Header.Set("Content-Type", "application/json")
+	rotBad.Header.Set("Authorization", "Bearer secret-key")
+	rotBadRR := httptest.NewRecorder()
+	h.ServeHTTP(rotBadRR, rotBad)
+	if rotBadRR.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on weak rotate token, got %d %s", rotBadRR.Code, rotBadRR.Body.String())
+	}
+	oldTokRR := httptest.NewRecorder()
+	h.ServeHTTP(oldTokRR, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token=old-password-123", nil))
+	if oldTokRR.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when using custom password as ?token=, got %d", oldTokRR.Code)
+	}
+}
+
+func TestMCPOverHTTPHonoursKeyTier(t *testing.T) {
+	t.Parallel()
+	application, cfg, h := testApp(t)
+	cfg.AdminAPIKey = "super-admin-key"
+	cfg.AgentAPIKey = "default-submit-key"
+
+	ctx := context.Background()
+	alice, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "bob", Title: "Bob"}); err != nil {
+		t.Fatal(err)
+	}
+
+	callMCP := func(handler http.Handler, bearer string, toolName string, args map[string]any) (int, map[string]any) {
+		t.Helper()
+		payload := map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"_meta": map[string]any{
+					mcpsdk.MetaKeyProtocolVersion:    mcpserver.ProtocolVersion20260728,
+					mcpsdk.MetaKeyClientCapabilities: map[string]any{},
+				},
+				"name":      toolName,
+				"arguments": args,
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", mcpserver.ProtocolVersion20260728)
+		req.Header.Set("Mcp-Method", "tools/call")
+		req.Header.Set("Mcp-Name", toolName)
+		if bearer != "" {
+			req.Header.Set("Authorization", "Bearer "+bearer)
+		}
+		rr := httptest.NewRecorder()
+		handler.ServeHTTP(rr, req)
+		var body map[string]any
+		_ = json.Unmarshal(rr.Body.Bytes(), &body)
+		return rr.Code, body
+	}
+
+	isToolError := func(body map[string]any) bool {
+		if body["error"] != nil {
+			return true
+		}
+		res, _ := body["result"].(map[string]any)
+		isErr, _ := res["isError"].(bool)
+		return isErr
+	}
+
+	// 1. Missing bearer -> 401.
+	if code, _ := callMCP(h, "", "list_podcasts", map[string]any{}); code != http.StatusUnauthorized {
+		t.Fatalf("missing bearer on /mcp: got %d, want 401", code)
+	}
+	// 2. Admin key can list_podcasts.
+	if code, body := callMCP(h, "super-admin-key", "list_podcasts", map[string]any{}); code != http.StatusOK || isToolError(body) {
+		t.Fatalf("admin list_podcasts failed: code=%d body=%v", code, body)
+	}
+	// 3. Default submitter cannot list_podcasts or publish to alice.
+	if code, body := callMCP(h, "default-submit-key", "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
+		t.Fatalf("default submitter list_podcasts must be denied: code=%d body=%v", code, body)
+	}
+	if code, body := callMCP(h, "default-submit-key", "publish_agent_update", map[string]any{
+		"title": "No", "content": "Good morning Alice, blocked.", "podcast_id": "alice",
+	}); code != http.StatusOK || !isToolError(body) {
+		t.Fatalf("default submitter publish to alice must be denied: code=%d body=%v", code, body)
+	}
+	// 4. Per-show key (alice) cannot list_podcasts or publish to bob, CAN publish to alice.
+	if code, body := callMCP(h, alice.SubmitKey, "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
+		t.Fatalf("alice list_podcasts must be denied: code=%d body=%v", code, body)
+	}
+	if code, body := callMCP(h, alice.SubmitKey, "publish_agent_update", map[string]any{
+		"title": "No", "content": "Good morning Bob, blocked.", "podcast_id": "bob",
+	}); code != http.StatusOK || !isToolError(body) {
+		t.Fatalf("alice publish to bob must be denied: code=%d body=%v", code, body)
+	}
+	if code, body := callMCP(h, alice.SubmitKey, "publish_agent_update", map[string]any{
+		"title": "Alice OK", "content": "Good morning Alice, allowed via HTTP MCP.",
+	}); code != http.StatusOK || isToolError(body) {
+		t.Fatalf("alice publish via HTTP MCP failed: code=%d body=%v", code, body)
+	}
+	// 5. Bare MCP HTTPHandler without principal middleware must fail closed (never act as admin).
+	bare := mcpserver.HTTPHandler(mcpserver.NewServer(application))
+	if code, body := callMCP(bare, "", "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
+		t.Fatalf("bare MCP handler without principal must fail closed: code=%d body=%v", code, body)
 	}
 }

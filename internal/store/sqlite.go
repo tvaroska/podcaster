@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS episodes (
     content_type TEXT NOT NULL DEFAULT '',
     error_message TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
+    claimed_at TEXT,
     published_at TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_episodes_created_at ON episodes(created_at DESC);
@@ -94,6 +95,10 @@ func OpenSQLite(path string) (*SQLite, error) {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite chapters_json: %w", err)
 	}
+	if err := ensureColumn(db, "episodes", "claimed_at", "TEXT"); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("migrate sqlite claimed_at: %w", err)
+	}
 	if err := ensureColumn(db, "podcasts", "submit_key", "TEXT NOT NULL DEFAULT ''"); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("migrate sqlite submit_key: %w", err)
@@ -128,12 +133,12 @@ func (s *SQLite) Create(ctx context.Context, ep *episode.Episode) error {
 	_, err = s.db.ExecContext(ctx, `
 INSERT INTO episodes (
     id, podcast_id, title, description, script_text, category, voice_id, image_url, chapters_json,
-    status, audio_uri, duration_seconds, file_size_bytes, content_type, error_message, created_at, published_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    status, audio_uri, duration_seconds, file_size_bytes, content_type, error_message, created_at, claimed_at, published_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		ep.ID, ep.PodcastID, ep.Title, ep.Description, ep.ScriptText, ep.Category, ep.VoiceID, ep.ImageURL, chaptersJSON,
 		string(ep.Status), ep.AudioURI,
 		ep.DurationSeconds, ep.FileSizeBytes, ep.ContentType, ep.ErrorMessage,
-		ep.CreatedAt.UTC().Format(sqliteTimeLayout), formatTimePtr(ep.PublishedAt),
+		ep.CreatedAt.UTC().Format(sqliteTimeLayout), formatTimePtr(ep.ClaimedAt), formatTimePtr(ep.PublishedAt),
 	)
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "unique") {
@@ -169,12 +174,24 @@ func (s *SQLite) List(ctx context.Context, f episode.ListFilter) ([]*episode.Epi
 	args := []any{}
 	var wheres []string
 	if f.Status != "" {
-		status := f.Status
-		if status == episode.StatusQueued {
-			status = episode.StatusPending
-		}
+		status := normalizeStatus(f.Status)
 		wheres = append(wheres, `status = ?`)
 		args = append(args, string(status))
+	} else if len(f.Statuses) > 0 {
+		placeholders := make([]string, len(f.Statuses))
+		for i, st := range f.Statuses {
+			placeholders[i] = `?`
+			args = append(args, string(normalizeStatus(st)))
+		}
+		wheres = append(wheres, `status IN (`+strings.Join(placeholders, `, `)+`)`)
+	}
+	if f.Cancelled != nil {
+		if *f.Cancelled {
+			wheres = append(wheres, `substr(error_message, 1, ?) = ?`)
+		} else {
+			wheres = append(wheres, `substr(error_message, 1, ?) != ?`)
+		}
+		args = append(args, len(episode.CancelledErrorPrefix), episode.CancelledErrorPrefix)
 	}
 	if f.OnlyDefault {
 		wheres = append(wheres, `podcast_id = ''`)
@@ -213,12 +230,12 @@ func (s *SQLite) Update(ctx context.Context, ep *episode.Episode) error {
 	res, err := s.db.ExecContext(ctx, `
 UPDATE episodes SET
     podcast_id=?, title=?, description=?, script_text=?, category=?, voice_id=?, image_url=?, chapters_json=?,
-    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, published_at=?
+    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, claimed_at=?, published_at=?
 WHERE id=?`,
 		ep.PodcastID, ep.Title, ep.Description, ep.ScriptText, ep.Category, ep.VoiceID, ep.ImageURL, chaptersJSON,
 		string(ep.Status), ep.AudioURI,
 		ep.DurationSeconds, ep.FileSizeBytes, ep.ContentType, ep.ErrorMessage,
-		formatTimePtr(ep.PublishedAt), ep.ID,
+		formatTimePtr(ep.ClaimedAt), formatTimePtr(ep.PublishedAt), ep.ID,
 	)
 	if err != nil {
 		return err
@@ -260,12 +277,12 @@ func (s *SQLite) MutateEpisode(ctx context.Context, id string, fn func(ep *episo
 	if _, err := tx.ExecContext(ctx, `
 UPDATE episodes SET
     podcast_id=?, title=?, description=?, script_text=?, category=?, voice_id=?, image_url=?, chapters_json=?,
-    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, published_at=?
+    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, claimed_at=?, published_at=?
 WHERE id=?`,
 		ep.PodcastID, ep.Title, ep.Description, ep.ScriptText, ep.Category, ep.VoiceID, ep.ImageURL, chaptersJSON,
 		string(ep.Status), ep.AudioURI,
 		ep.DurationSeconds, ep.FileSizeBytes, ep.ContentType, ep.ErrorMessage,
-		formatTimePtr(ep.PublishedAt), ep.ID,
+		formatTimePtr(ep.ClaimedAt), formatTimePtr(ep.PublishedAt), ep.ID,
 	); err != nil {
 		return nil, err
 	}
@@ -282,7 +299,13 @@ func (s *SQLite) CompareAndSwapStatus(ctx context.Context, id string, from, to e
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	res, err := tx.ExecContext(ctx, `UPDATE episodes SET status=? WHERE id=? AND status=?`, string(to), id, string(from))
+	var res sql.Result
+	if to == episode.StatusProcessing {
+		now := time.Now().UTC().Format(sqliteTimeLayout)
+		res, err = tx.ExecContext(ctx, `UPDATE episodes SET status=?, claimed_at=? WHERE id=? AND status=?`, string(to), now, id, string(from))
+	} else {
+		res, err = tx.ExecContext(ctx, `UPDATE episodes SET status=? WHERE id=? AND status=?`, string(to), id, string(from))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -325,7 +348,7 @@ func (s *SQLite) Close() error {
 	return s.db.Close()
 }
 
-const episodeColumns = `id, podcast_id, title, description, script_text, category, voice_id, image_url, chapters_json, status, audio_uri, duration_seconds, file_size_bytes, content_type, error_message, created_at, published_at`
+const episodeColumns = `id, podcast_id, title, description, script_text, category, voice_id, image_url, chapters_json, status, audio_uri, duration_seconds, file_size_bytes, content_type, error_message, created_at, claimed_at, published_at`
 
 type rowScanner interface {
 	Scan(dest ...any) error
@@ -337,13 +360,14 @@ func scanEpisode(row rowScanner) (*episode.Episode, error) {
 		chaptersJSON string
 		status       string
 		created      string
+		claimed      sql.NullString
 		published    sql.NullString
 		duration     float64
 		fileSize     int64
 	)
 	err := row.Scan(
 		&ep.ID, &ep.PodcastID, &ep.Title, &ep.Description, &ep.ScriptText, &ep.Category, &ep.VoiceID, &ep.ImageURL, &chaptersJSON,
-		&status, &ep.AudioURI, &duration, &fileSize, &ep.ContentType, &ep.ErrorMessage, &created, &published,
+		&status, &ep.AudioURI, &duration, &fileSize, &ep.ContentType, &ep.ErrorMessage, &created, &claimed, &published,
 	)
 	if err != nil {
 		return nil, err
@@ -356,26 +380,44 @@ func scanEpisode(row rowScanner) (*episode.Episode, error) {
 	ep.Status = episode.Status(status)
 	ep.DurationSeconds = duration
 	ep.FileSizeBytes = fileSize
-	t, err := time.Parse(time.RFC3339Nano, created)
+	t, err := parseSQLiteTime(created)
 	if err != nil {
-		t, err = time.Parse(time.RFC3339, created)
-		if err != nil {
-			return nil, fmt.Errorf("parse created_at: %w", err)
-		}
+		return nil, fmt.Errorf("parse created_at: %w", err)
 	}
-	ep.CreatedAt = t.UTC()
-	if published.Valid && published.String != "" {
-		pt, err := time.Parse(time.RFC3339Nano, published.String)
+	ep.CreatedAt = t
+	if claimed.Valid && claimed.String != "" {
+		ct, err := parseSQLiteTime(claimed.String)
 		if err != nil {
-			pt, err = time.Parse(time.RFC3339, published.String)
-			if err != nil {
-				return nil, fmt.Errorf("parse published_at: %w", err)
-			}
+			return nil, fmt.Errorf("parse claimed_at: %w", err)
 		}
-		pt = pt.UTC()
+		ep.ClaimedAt = &ct
+	}
+	if published.Valid && published.String != "" {
+		pt, err := parseSQLiteTime(published.String)
+		if err != nil {
+			return nil, fmt.Errorf("parse published_at: %w", err)
+		}
 		ep.PublishedAt = &pt
 	}
 	return &ep, nil
+}
+
+func parseSQLiteTime(raw string) (time.Time, error) {
+	t, err := time.Parse(time.RFC3339Nano, raw)
+	if err != nil {
+		t, err = time.Parse(time.RFC3339, raw)
+		if err != nil {
+			return time.Time{}, err
+		}
+	}
+	return t.UTC(), nil
+}
+
+func normalizeStatus(st episode.Status) episode.Status {
+	if st == episode.StatusQueued {
+		return episode.StatusPending
+	}
+	return st
 }
 
 func (s *SQLite) CreatePodcast(ctx context.Context, p *podcast.Podcast) error {
@@ -439,6 +481,46 @@ WHERE id=?`,
 		return ErrNotFound
 	}
 	return nil
+}
+
+func (s *SQLite) MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	row := tx.QueryRowContext(ctx, `
+SELECT id, title, description, author, image_url, username, password, token, submit_key, created_at
+FROM podcasts WHERE id = ?`, id)
+	p, err := scanPodcast(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	snapshot := *p
+	origID := p.ID
+	origCreatedAt := p.CreatedAt
+	if err := fn(p); err != nil {
+		return &snapshot, err
+	}
+	p.ID = origID
+	p.CreatedAt = origCreatedAt
+
+	if _, err := tx.ExecContext(ctx, `
+UPDATE podcasts SET
+    title=?, description=?, author=?, image_url=?, username=?, password=?, token=?, submit_key=?
+WHERE id=?`,
+		p.Title, p.Description, p.Author, p.ImageURL, p.Username, p.Password, p.Token, p.SubmitKey, p.ID,
+	); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return p, nil
 }
 
 func (s *SQLite) GetPodcastBySubmitKey(ctx context.Context, submitKey string) (*podcast.Podcast, error) {

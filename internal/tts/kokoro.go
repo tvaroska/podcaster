@@ -517,6 +517,7 @@ func (k *KokoroEngine) runKokoro(ctx context.Context, bin, model, voices, tokens
 		fmt.Sprintf("--sid=%d", sid),
 		fmt.Sprintf("--kokoro-length-scale=%.2f", lengthScale),
 		"--output-filename="+wav,
+		"--",
 		text,
 	)
 	cmd := exec.CommandContext(ctx, bin, args...)

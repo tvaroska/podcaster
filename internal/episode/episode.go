@@ -39,6 +39,7 @@ type Episode struct {
 	ContentType     string     `json:"content_type,omitempty"`
 	ErrorMessage    string     `json:"error_message,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
+	ClaimedAt       *time.Time `json:"claimed_at,omitempty"`
 	PublishedAt     *time.Time `json:"published_at,omitempty"`
 }
 
@@ -66,6 +67,8 @@ type UpdateInput struct {
 // ListFilter controls listing and pagination.
 type ListFilter struct {
 	Status      Status
+	Statuses    []Status
+	Cancelled   *bool
 	PodcastID   string
 	OnlyDefault bool
 	Limit       int

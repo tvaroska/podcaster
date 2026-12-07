@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -15,6 +16,7 @@ import (
 	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
+	"github.com/tvaroska/podcaster/internal/tts"
 )
 
 func postMCPJSON(t *testing.T, url string, headers map[string]string, payload map[string]any) (*http.Response, map[string]any) {
@@ -55,7 +57,11 @@ func postMCPJSON(t *testing.T, url string, headers map[string]string, payload ma
 func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 	application, _ := testSession(t)
 	srv := NewServer(application)
-	ts := httptest.NewServer(HTTPHandler(srv))
+	baseHandler := HTTPHandler(srv)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ctx := auth.WithPrincipal(r.Context(), auth.Principal{Role: auth.RoleAdmin})
+		baseHandler.ServeHTTP(w, r.WithContext(ctx))
+	}))
 	t.Cleanup(ts.Close)
 
 	hdrs := map[string]string{"MCP-Protocol-Version": ProtocolVersion20260728}
@@ -251,8 +257,26 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		Status:     episode.StatusReady,
 		CreatedAt:  time.Now().UTC(),
 	}
-	if err := application.Store.Create(ctx, readyBob); err != nil {
-		t.Fatal(err)
+	pendingBob := &episode.Episode{
+		ID:         "ep_task_pending_bob",
+		PodcastID:  "bob",
+		Title:      "Pending Bob Episode",
+		ScriptText: "Queued Bob script.",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	pendingDef := &episode.Episode{
+		ID:         "ep_task_pending_default",
+		PodcastID:  "",
+		Title:      "Pending Default Episode",
+		ScriptText: "Queued default script.",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	for _, ep := range []*episode.Episode{readyBob, pendingBob, pendingDef} {
+		if err := application.Store.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	aliceCtx := auth.WithPrincipal(ctx, auth.Principal{Role: auth.RolePodcastSubmitter, PodcastID: "alice"})
@@ -294,30 +318,161 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("expected cancelled task, got %+v", cancelled)
 	}
 
-	// 4. tasks/list scoped to Alice only sees Alice's task, never Bob's.
-	listed, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, aliceSession, "tasks/list", &TaskListParams{Status: "cancelled"})
+	// 4. tasks/list without podcast_id is auto-scoped for both per-show and default submitters (SG-7).
+	aliceWorking, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, aliceSession, "tasks/list", &TaskListParams{Status: "cancelled"})
 	if err != nil {
-		t.Fatalf("tasks/list alice: %v", err)
+		t.Fatalf("tasks/list alice cancelled: %v", err)
 	}
-	if len(listed.Tasks) != 1 || listed.Tasks[0].TaskID != pendingEp.ID {
-		t.Fatalf("unexpected alice task list: %+v", listed.Tasks)
+	if len(aliceWorking.Tasks) != 1 || aliceWorking.Tasks[0].TaskID != pendingEp.ID {
+		t.Fatalf("unexpected alice cancelled task list: %+v", aliceWorking.Tasks)
+	}
+	aliceAll, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, aliceSession, "tasks/list", &TaskListParams{})
+	if err != nil {
+		t.Fatalf("tasks/list alice all: %v", err)
+	}
+	if len(aliceAll.Tasks) != 1 || aliceAll.Tasks[0].TaskID != pendingEp.ID {
+		t.Fatalf("alice unfiltered tasks/list leaked foreign tasks: %+v", aliceAll.Tasks)
+	}
+	defSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleDefaultSubmitter}))
+	defAll, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, defSession, "tasks/list", &TaskListParams{})
+	if err != nil {
+		t.Fatalf("tasks/list default: %v", err)
+	}
+	if len(defAll.Tasks) != 1 || defAll.Tasks[0].TaskID != pendingDef.ID {
+		t.Fatalf("default submitter tasks/list leaked per-show tasks: %+v", defAll.Tasks)
 	}
 
-	// 5. Per-show isolation: Alice cannot get/update/cancel/list Bob's task.
+	// 5. Per-show isolation: Alice cannot get/cancel/list Bob's PENDING or READY task (SG-7).
 	if _, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, aliceSession, "tasks/get", &TaskGetParams{TaskID: readyBob.ID}); err == nil {
 		t.Fatal("expected error when alice reads bob task")
 	}
-	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, aliceSession, "tasks/cancel", &TaskCancelParams{TaskID: readyBob.ID}); err == nil {
-		t.Fatal("expected error when alice cancels bob task")
+	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, aliceSession, "tasks/cancel", &TaskCancelParams{TaskID: pendingBob.ID}); err == nil {
+		t.Fatal("expected error when alice cancels bob pending task")
+	}
+	if bobAfter, err := application.Store.Get(ctx, pendingBob.ID); err != nil || bobAfter.Status != episode.StatusPending {
+		t.Fatalf("bob pending task must remain PENDING after refused foreign cancel, got %+v err=%v", bobAfter, err)
+	}
+	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, defSession, "tasks/cancel", &TaskCancelParams{TaskID: pendingBob.ID}); err == nil {
+		t.Fatal("expected error when default submitter cancels bob pending task")
 	}
 	if _, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, aliceSession, "tasks/list", &TaskListParams{PodcastID: "bob"}); err == nil {
 		t.Fatal("expected error when alice lists bob tasks")
 	}
 
 	// 6. Admin cannot cancel an already READY episode.
-	adminSession := connectTaskClient(t, srv, ctx)
+	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
 	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, adminSession, "tasks/cancel", &TaskCancelParams{TaskID: readyBob.ID}); err == nil {
 		t.Fatal("expected error cancelling already-READY episode")
+	}
+}
+
+type failingTTSEngine struct{}
+
+func (failingTTSEngine) Synthesize(context.Context, string, string) (*tts.Result, error) {
+	return nil, errors.New("synthetic synthesis failure")
+}
+
+func TestFailedTaskStaysTerminal(t *testing.T) {
+	ctx := context.Background()
+	application, _ := testSession(t)
+	srv := NewServer(application)
+	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
+
+	ep := &episode.Episode{
+		ID:         "ep_fail_terminal_mcp",
+		Title:      "Fail Terminal",
+		ScriptText: "Will fail once and stay failed.",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := application.Store.Create(ctx, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	origEngine := application.Worker.Engine
+	application.Worker.Engine = failingTTSEngine{}
+	application.Worker.MaxRetries = 0
+	if err := application.Worker.Process(ctx, ep.ID); err == nil {
+		t.Fatal("expected initial worker failure")
+	}
+
+	gotFailed, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, adminSession, "tasks/get", &TaskGetParams{TaskID: ep.ID})
+	if err != nil {
+		t.Fatalf("tasks/get after failure: %v", err)
+	}
+	if gotFailed.Status != TaskStatusFailed || gotFailed.PollInterval != 0 {
+		t.Fatalf("expected terminal failed with pollInterval=0, got %+v", gotFailed)
+	}
+
+	// Even with a healthy engine on a second Worker.Process, terminal FAILED must never publish.
+	application.Worker.Engine = origEngine
+	if err := application.Worker.Process(ctx, ep.ID); err != nil {
+		t.Fatalf("second Worker.Process returned err: %v", err)
+	}
+	gotAfter, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, adminSession, "tasks/get", &TaskGetParams{TaskID: ep.ID})
+	if err != nil {
+		t.Fatalf("tasks/get after retry attempt: %v", err)
+	}
+	if gotAfter.Status != TaskStatusFailed {
+		t.Fatalf("terminal failed task transitioned to %s", gotAfter.Status)
+	}
+}
+
+func TestTasksListStatusFilterBeforeLimit(t *testing.T) {
+	ctx := context.Background()
+	application, _ := testSession(t)
+	srv := NewServer(application)
+	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
+
+	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
+	seed := []*episode.Episode{
+		{ID: "ep_pend_old", Title: "Pend Old", ScriptText: "x", Status: episode.StatusPending, CreatedAt: base},
+		{ID: "ep_proc_old", Title: "Proc Old", ScriptText: "x", Status: episode.StatusProcessing, CreatedAt: base.Add(1 * time.Second)},
+		{ID: "ep_canc_old", Title: "Canc Old", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: episode.CancelledErrorPrefix + " old", CreatedAt: base.Add(2 * time.Second)},
+		{ID: "ep_fail_1", Title: "Fail 1", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: "err 1", CreatedAt: base.Add(3 * time.Second)},
+		{ID: "ep_fail_2", Title: "Fail 2", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: "err 2", CreatedAt: base.Add(4 * time.Second)},
+		{ID: "ep_ready_1", Title: "Ready 1", ScriptText: "x", Status: episode.StatusReady, CreatedAt: base.Add(5 * time.Second)},
+		{ID: "ep_ready_2", Title: "Ready 2", ScriptText: "x", Status: episode.StatusReady, CreatedAt: base.Add(6 * time.Second)},
+		{ID: "ep_ready_3", Title: "Ready 3", ScriptText: "x", Status: episode.StatusReady, CreatedAt: base.Add(7 * time.Second)},
+	}
+	for _, ep := range seed {
+		if err := application.Store.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// status=working with limit=1 must find ep_proc_old behind 6 newer episodes and return nextCursor.
+	w1, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, adminSession, "tasks/list", &TaskListParams{Status: "working", Limit: 1})
+	if err != nil {
+		t.Fatalf("tasks/list working p1: %v", err)
+	}
+	if len(w1.Tasks) != 1 || w1.Tasks[0].TaskID != "ep_proc_old" || w1.NextCursor == "" {
+		t.Fatalf("unexpected working page 1: tasks=%+v nextCursor=%q", w1.Tasks, w1.NextCursor)
+	}
+	w2, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, adminSession, "tasks/list", &TaskListParams{Status: "working", Limit: 1, Cursor: w1.NextCursor})
+	if err != nil {
+		t.Fatalf("tasks/list working p2: %v", err)
+	}
+	if len(w2.Tasks) != 1 || w2.Tasks[0].TaskID != "ep_pend_old" || w2.NextCursor != "" {
+		t.Fatalf("unexpected working page 2: tasks=%+v nextCursor=%q", w2.Tasks, w2.NextCursor)
+	}
+
+	// status=cancelled with limit=1 finds ep_canc_old behind newer FAILED and READY episodes.
+	canc, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, adminSession, "tasks/list", &TaskListParams{Status: "cancelled", Limit: 1})
+	if err != nil {
+		t.Fatalf("tasks/list cancelled: %v", err)
+	}
+	if len(canc.Tasks) != 1 || canc.Tasks[0].TaskID != "ep_canc_old" || canc.NextCursor != "" {
+		t.Fatalf("unexpected cancelled list: %+v cursor=%q", canc.Tasks, canc.NextCursor)
+	}
+
+	// status=failed excludes cancelled episodes.
+	failed, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, adminSession, "tasks/list", &TaskListParams{Status: "failed", Limit: 10})
+	if err != nil {
+		t.Fatalf("tasks/list failed: %v", err)
+	}
+	if len(failed.Tasks) != 2 || failed.Tasks[0].TaskID != "ep_fail_2" || failed.Tasks[1].TaskID != "ep_fail_1" {
+		t.Fatalf("unexpected failed list: %+v", failed.Tasks)
 	}
 }
 

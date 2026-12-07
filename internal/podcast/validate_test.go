@@ -141,3 +141,41 @@ func TestNewSubmitKey(t *testing.T) {
 		t.Fatal("expected distinct random submit keys")
 	}
 }
+
+func TestValidateListenerSecrets(t *testing.T) {
+	longBuf := make([]byte, MaxListenerSecretLength+1)
+	for i := range longBuf {
+		longBuf[i] = 'a'
+	}
+
+	badSecrets := []string{"a", "short7!", "has space1", "has\ttab12", "ctrl\x01char", "bad\xffutf812", string(longBuf)}
+	for _, s := range badSecrets {
+		var verr *episode.ValidationError
+		err := ValidateCreate(CreateInput{ID: "alice", Title: "Alice", Password: s})
+		if !errors.As(err, &verr) || verr.Field != "password" {
+			t.Fatalf("ValidateCreate password=%q: got %v, want password ValidationError", s, err)
+		}
+		err = ValidateCreate(CreateInput{ID: "alice", Title: "Alice", Token: s})
+		if !errors.As(err, &verr) || verr.Field != "token" {
+			t.Fatalf("ValidateCreate token=%q: got %v, want token ValidationError", s, err)
+		}
+		err = ValidateRotate(RotateOptions{Password: s})
+		if !errors.As(err, &verr) || verr.Field != "password" {
+			t.Fatalf("ValidateRotate password=%q: got %v, want password ValidationError", s, err)
+		}
+		err = ValidateRotate(RotateOptions{Token: s})
+		if !errors.As(err, &verr) || verr.Field != "token" {
+			t.Fatalf("ValidateRotate token=%q: got %v, want token ValidationError", s, err)
+		}
+	}
+
+	if err := ValidateCreate(CreateInput{ID: "alice", Title: "Alice", Password: "valid-pass", Token: "valid-token"}); err != nil {
+		t.Fatalf("valid secrets rejected on create: %v", err)
+	}
+	if err := ValidateRotate(RotateOptions{Password: "valid-pass", Token: "valid-token"}); err != nil {
+		t.Fatalf("valid secrets rejected on rotate: %v", err)
+	}
+	if err := ValidateRotate(RotateOptions{}); err != nil {
+		t.Fatalf("empty rotate options should be valid: %v", err)
+	}
+}

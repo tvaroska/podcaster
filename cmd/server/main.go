@@ -40,10 +40,18 @@ func main() {
 	}
 	defer application.Close()
 
+	reconcileInterval := time.Duration(0)
+	if cfg.JobBackend == config.BackendCloudRun {
+		reconcileInterval = cfg.ReconcileInterval
+	}
+	reconcileDone := make(chan struct{})
 	go func() {
-		if err := application.Reconcile(ctx); err != nil {
-			log.Warn("startup reconciliation completed with errors", "err", err)
-		}
+		defer close(reconcileDone)
+		runReconcileLoop(ctx, reconcileInterval, application.Reconcile, log)
+	}()
+	defer func() {
+		stop()
+		<-reconcileDone
 	}()
 
 	png, err := cover.Load(cfg.PodcastImageFile)
@@ -89,6 +97,30 @@ func main() {
 		if err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("listen", "err", err)
 			os.Exit(1)
+		}
+	}
+}
+
+func runReconcileLoop(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, log *slog.Logger) {
+	if log == nil {
+		log = slog.Default()
+	}
+	if err := reconcile(ctx); err != nil && ctx.Err() == nil {
+		log.Warn("reconciliation completed with errors", "err", err)
+	}
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if err := reconcile(ctx); err != nil && ctx.Err() == nil {
+				log.Warn("reconciliation completed with errors", "err", err)
+			}
 		}
 	}
 }

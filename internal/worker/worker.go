@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -16,6 +17,11 @@ import (
 	"github.com/tvaroska/podcaster/internal/tts"
 )
 
+const (
+	defaultPublishAttempts   = 3
+	defaultPublishRetryDelay = 100 * time.Millisecond
+)
+
 // Worker synthesizes an episode and publishes the enclosure.
 type Worker struct {
 	Store                  store.Store
@@ -23,6 +29,8 @@ type Worker struct {
 	Engine                 tts.Engine
 	FFmpegBin              string
 	DefaultVoice           string
+	MaxRetries             int
+	PublishRetryDelay      time.Duration
 	AllowReclaimProcessing bool
 	Log                    *slog.Logger
 }
@@ -34,12 +42,14 @@ func (w *Worker) logger() *slog.Logger {
 	return slog.Default()
 }
 
-// claim checks status and transitions the episode to PROCESSING, allowing
-// retries if the episode previously failed or was interrupted.
+// claim checks status and transitions the episode to PROCESSING.
+// StatusFailed is terminal and is never re-claimed; Cloud Run task retries
+// reclaim StatusProcessing using CLOUD_RUN_TASK_ATTEMPT > 0.
 func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episode.Episode, error) {
 	// First, attempt standard transition from PENDING -> PROCESSING.
 	ep, err := w.Store.CompareAndSwapStatus(ctx, id, episode.StatusPending, episode.StatusProcessing)
 	if err == nil {
+		log.Info("claimed PENDING episode")
 		return ep, nil
 	}
 	if !errors.Is(err, store.ErrConflict) {
@@ -63,25 +73,32 @@ func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episo
 	case episode.StatusFailed:
 		if episode.IsCancelledMessage(ep.ErrorMessage) {
 			log.Info("skip cancelled episode", "reason", ep.ErrorMessage)
-			return nil, nil
+		} else {
+			log.Info("skip terminal FAILED episode", "error", ep.ErrorMessage)
 		}
-		log.Info("retrying failed episode", "prev_error", ep.ErrorMessage)
-		claimed, err := w.Store.CompareAndSwapStatus(ctx, id, episode.StatusFailed, episode.StatusProcessing)
-		if err != nil {
-			if errors.Is(err, store.ErrConflict) {
-				log.Info("conflict retrying failed episode; skipping", "status", ep.Status)
-				return nil, nil
-			}
-			return nil, fmt.Errorf("claim failed episode for retry: %w", err)
-		}
-		return claimed, nil
+		return nil, nil
 
 	case episode.StatusProcessing:
-		// If running under Cloud Run Jobs with task retry attempt > 0, or if worker allows reclaiming PROCESSING:
 		attempt := os.Getenv("CLOUD_RUN_TASK_ATTEMPT")
 		if (attempt != "" && attempt != "0") || w.AllowReclaimProcessing {
+			now := time.Now().UTC()
+			var errNoLongerProcessing = errors.New("episode no longer processing")
+			reclaimed, merr := w.Store.MutateEpisode(ctx, id, func(cur *episode.Episode) error {
+				if cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage) {
+					return errNoLongerProcessing
+				}
+				cur.ClaimedAt = &now
+				return nil
+			})
+			if errors.Is(merr, errNoLongerProcessing) {
+				log.Info("skip episode transitioned before reclaim")
+				return nil, nil
+			}
+			if merr != nil {
+				return nil, fmt.Errorf("reclaim processing episode: %w", merr)
+			}
 			log.Info("reclaiming PROCESSING episode on task retry", "attempt", attempt)
-			return ep, nil
+			return reclaimed, nil
 		}
 		log.Info("skip episode already in PROCESSING by another worker")
 		return nil, nil
@@ -183,28 +200,47 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 
 	now := time.Now().UTC()
 	var errSkipPublish = errors.New("episode cancelled or no longer processing")
-	published, err := w.Store.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
-		if cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage) {
-			return errSkipPublish
+	delay := w.PublishRetryDelay
+	if delay <= 0 {
+		delay = defaultPublishRetryDelay
+	}
+	var (
+		published *episode.Episode
+		pubErr    error
+	)
+	for attempt := 0; attempt < defaultPublishAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(delay * time.Duration(1<<(attempt-1)))
 		}
-		if len(result.Chapters) > 0 {
-			cur.Chapters = mergeResolvedChapters(cur.Chapters, result.Chapters)
+		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		published, pubErr = w.Store.MutateEpisode(pubCtx, ep.ID, func(cur *episode.Episode) error {
+			if cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage) {
+				return errSkipPublish
+			}
+			if len(result.Chapters) > 0 {
+				cur.Chapters = mergeResolvedChapters(cur.Chapters, result.Chapters)
+			}
+			cur.Status = episode.StatusReady
+			cur.AudioURI = key
+			cur.FileSizeBytes = n
+			cur.ContentType = result.ContentType
+			cur.DurationSeconds = duration
+			cur.PublishedAt = &now
+			cur.ErrorMessage = ""
+			return nil
+		})
+		cancel()
+		if pubErr == nil || errors.Is(pubErr, errSkipPublish) || errors.Is(pubErr, store.ErrNotFound) {
+			break
 		}
-		cur.Status = episode.StatusReady
-		cur.AudioURI = key
-		cur.FileSizeBytes = n
-		cur.ContentType = result.ContentType
-		cur.DurationSeconds = duration
-		cur.PublishedAt = &now
-		cur.ErrorMessage = ""
-		return nil
-	})
-	if errors.Is(err, errSkipPublish) {
+		log.Warn("mark ready attempt failed", "attempt", attempt+1, "err", pubErr)
+	}
+	if errors.Is(pubErr, errSkipPublish) {
 		log.Info("episode cancelled or transitioned during synthesis; skipping publish")
 		return nil
 	}
-	if err != nil {
-		return fmt.Errorf("mark ready: %w", err)
+	if pubErr != nil {
+		return w.fail(ctx, ep, fmt.Errorf("mark ready: %w", pubErr))
 	}
 	log.Info("episode published", "bytes", n, "duration", duration, "key", key, "chapters", len(published.Chapters))
 	return nil
@@ -233,20 +269,43 @@ func mergeResolvedChapters(existing, resolved []episode.Chapter) []episode.Chapt
 	return out
 }
 
+func (w *Worker) retryAttemptPending() (int, bool) {
+	if w.MaxRetries <= 0 {
+		return 0, false
+	}
+	raw := strings.TrimSpace(os.Getenv("CLOUD_RUN_TASK_ATTEMPT"))
+	if raw == "" {
+		return 0, false
+	}
+	attempt, err := strconv.Atoi(raw)
+	if err != nil || attempt < 0 {
+		return 0, false
+	}
+	return attempt, attempt < w.MaxRetries
+}
+
 func (w *Worker) fail(ctx context.Context, ep *episode.Episode, cause error) error {
 	failCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
+	attempt, retrying := w.retryAttemptPending()
 	var errKeepTerminal = errors.New("preserve terminal status")
 	_, err := w.Store.MutateEpisode(failCtx, ep.ID, func(cur *episode.Episode) error {
-		if cur.Status == episode.StatusReady || (cur.Status == episode.StatusFailed && episode.IsCancelledMessage(cur.ErrorMessage)) {
+		if cur.Status == episode.StatusReady || cur.Status == episode.StatusFailed {
 			return errKeepTerminal
+		}
+		if retrying {
+			// Keep status PROCESSING while a Cloud Run retry can still claim it so
+			// REST and MCP never advertise terminal FAILED before retries exhaust.
+			cur.Status = episode.StatusProcessing
+			cur.ErrorMessage = fmt.Sprintf("attempt %d failed (retrying): %v", attempt+1, cause)
+			return nil
 		}
 		cur.Status = episode.StatusFailed
 		cur.ErrorMessage = cause.Error()
 		return nil
 	})
 	if err != nil && !errors.Is(err, errKeepTerminal) {
-		w.logger().Error("failed to persist FAILED status", "episode_id", ep.ID, "err", err, "cause", cause)
+		w.logger().Error("failed to persist failure status", "episode_id", ep.ID, "retrying", retrying, "err", err, "cause", cause)
 	}
 	return cause
 }

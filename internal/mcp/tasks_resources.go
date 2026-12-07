@@ -2,9 +2,11 @@ package mcp
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -86,6 +88,7 @@ type TaskListParams struct {
 	PodcastID string `json:"podcast_id,omitempty"`
 	Limit     int    `json:"limit,omitempty"`
 	Offset    int    `json:"offset,omitempty"`
+	Cursor    string `json:"cursor,omitempty"`
 }
 
 type TaskResult struct {
@@ -95,7 +98,24 @@ type TaskResult struct {
 
 type TaskListResult struct {
 	mcpsdk.ResultBase
-	Tasks []TaskState `json:"tasks"`
+	Tasks      []TaskState `json:"tasks"`
+	NextCursor string      `json:"nextCursor,omitempty"`
+}
+
+func encodeTaskCursor(offset int) string {
+	return base64.RawURLEncoding.EncodeToString([]byte(strconv.Itoa(offset)))
+}
+
+func decodeTaskCursor(cursor string) (int, error) {
+	raw, err := base64.RawURLEncoding.DecodeString(strings.TrimSpace(cursor))
+	if err != nil {
+		return 0, fmt.Errorf("invalid cursor")
+	}
+	n, err := strconv.Atoi(string(raw))
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid cursor")
+	}
+	return n, nil
 }
 
 func showSlugForEpisode(podcastID string) string {
@@ -170,7 +190,10 @@ func toTaskState(ep *episode.Episode) TaskState {
 }
 
 func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
-	p := principalOrAdmin(ctx)
+	p, err := principalFromContext(ctx)
+	if err != nil {
+		return err
+	}
 	if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 		return errors.New("forbidden: default submit key cannot access user podcast episode")
 	}
@@ -183,6 +206,9 @@ func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
 func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/get",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskGetParams) (*TaskResult, error) {
+			if _, err := principalFromContext(ctx); err != nil {
+				return nil, err
+			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
 			}
@@ -201,6 +227,9 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 
 	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/update",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskUpdateParams) (*TaskResult, error) {
+			if _, err := principalFromContext(ctx); err != nil {
+				return nil, err
+			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
 			}
@@ -230,6 +259,9 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 
 	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/cancel",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskCancelParams) (*TaskResult, error) {
+			if _, err := principalFromContext(ctx); err != nil {
+				return nil, err
+			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
 			}
@@ -259,24 +291,49 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 			if params == nil {
 				params = &TaskListParams{}
 			}
+			p, err := principalFromContext(ctx)
+			if err != nil {
+				return nil, err
+			}
 			limit := params.Limit
-			if limit > 100 {
+			if limit <= 0 {
+				limit = 50
+			} else if limit > 100 {
 				limit = 100
+			}
+			offset := params.Offset
+			if offset < 0 {
+				offset = 0
+			}
+			if strings.TrimSpace(params.Cursor) != "" {
+				decoded, derr := decodeTaskCursor(params.Cursor)
+				if derr != nil {
+					return nil, derr
+				}
+				offset = decoded
 			}
 			filter := episode.ListFilter{
 				PodcastID: strings.ToLower(strings.TrimSpace(params.PodcastID)),
-				Limit:     limit,
-				Offset:    params.Offset,
+				Offset:    offset,
 			}
 			if st := strings.ToLower(strings.TrimSpace(params.Status)); st != "" {
 				switch TaskStatus(st) {
+				case TaskStatusWorking:
+					filter.Statuses = []episode.Status{episode.StatusPending, episode.StatusProcessing}
 				case TaskStatusCompleted:
 					filter.Status = episode.StatusReady
-				case TaskStatusFailed, TaskStatusCancelled:
+				case TaskStatusFailed:
 					filter.Status = episode.StatusFailed
+					cancelled := false
+					filter.Cancelled = &cancelled
+				case TaskStatusCancelled:
+					filter.Status = episode.StatusFailed
+					cancelled := true
+					filter.Cancelled = &cancelled
+				default:
+					return &TaskListResult{Tasks: []TaskState{}}, nil
 				}
 			}
-			p := principalOrAdmin(ctx)
 			switch p.Role {
 			case auth.RoleDefaultSubmitter:
 				if filter.PodcastID != "" {
@@ -289,20 +346,40 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 				}
 				filter.PodcastID = p.PodcastID
 			}
+			hasMore := false
+			if limit < 100 {
+				filter.Limit = limit + 1
+			} else {
+				filter.Limit = 100
+			}
 			eps, err := a.Store.List(ctx, filter)
 			if err != nil {
 				return nil, err
 			}
-			wantTaskStatus := TaskStatus(strings.ToLower(strings.TrimSpace(params.Status)))
+			if limit < 100 {
+				if len(eps) > limit {
+					hasMore = true
+					eps = eps[:limit]
+				}
+			} else if len(eps) == 100 {
+				peekFilter := filter
+				peekFilter.Limit = 1
+				peekFilter.Offset = offset + 100
+				peek, perr := a.Store.List(ctx, peekFilter)
+				if perr != nil {
+					return nil, perr
+				}
+				hasMore = len(peek) > 0
+			}
 			tasks := make([]TaskState, 0, len(eps))
 			for _, ep := range eps {
-				ts := toTaskState(ep)
-				if wantTaskStatus != "" && ts.Status != wantTaskStatus {
-					continue
-				}
-				tasks = append(tasks, ts)
+				tasks = append(tasks, toTaskState(ep))
 			}
-			return &TaskListResult{Tasks: tasks}, nil
+			res := &TaskListResult{Tasks: tasks}
+			if hasMore {
+				res.NextCursor = encodeTaskCursor(offset + len(eps))
+			}
+			return res, nil
 		})
 }
 
@@ -314,7 +391,10 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 		Description: "JSON catalog of private podcast shows visible to the authenticated principal.",
 		MIMEType:    "application/json",
 	}, func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
-		p := principalOrAdmin(ctx)
+		p, err := principalFromContext(ctx)
+		if err != nil {
+			return nil, err
+		}
 		type showSummary struct {
 			ID          string `json:"id"`
 			Title       string `json:"title"`
@@ -378,6 +458,9 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 	})
 
 	readEpisodeResource := func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
+		if _, err := principalFromContext(ctx); err != nil {
+			return nil, err
+		}
 		uri := req.Params.URI
 		showID, epID, sub, ok := parseEpisodeResourceURI(uri)
 		if !ok {

@@ -590,3 +590,148 @@ printf "ID3chaptermp3" > "$last"
 		t.Fatalf("chapter marker leaked to sherpa-onnx args:\n%s", string(logged))
 	}
 }
+
+func TestKokoroTextStartingWithDashes(t *testing.T) {
+	dir := t.TempDir()
+	argsLog := filepath.Join(dir, "dash_args.log")
+	kokoroBin := filepath.Join(dir, "fake-kokoro-dash")
+	ffmpegBin := filepath.Join(dir, "fake-ffmpeg-dash")
+
+	writeExecutable(t, kokoroBin, `#!/bin/sh
+set -e
+out=""
+: > "`+argsLog+`"
+for arg in "$@"; do
+  printf '%s\n' "$arg" >> "`+argsLog+`"
+  case "$arg" in
+    --output-filename=*) out="${arg#--output-filename=}" ;;
+  esac
+done
+printf "RIFFfakewavdata" > "$out"
+`)
+	writeExecutable(t, ffmpegBin, `#!/bin/sh
+for last; do true; done
+printf "ID3fakemp3data" > "$last"
+`)
+
+	modelDir := filepath.Join(dir, "kokoro-multi-lang-v1_0")
+	if err := os.MkdirAll(filepath.Join(modelDir, "espeak-ng-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	eng := &KokoroEngine{
+		Bin:          kokoroBin,
+		ModelDir:     modelDir,
+		Speed:        1.0,
+		Threads:      2,
+		FFmpegBin:    ffmpegBin,
+		DefaultVoice: DefaultKokoroVoice,
+	}
+
+	res, err := eng.Synthesize(context.Background(), "--help me", "af_heart")
+	if err != nil {
+		t.Fatalf("Synthesize failed: %v", err)
+	}
+	_ = res.Close()
+
+	raw, err := os.ReadFile(argsLog)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(raw)), "\n")
+	if len(lines) < 2 {
+		t.Fatalf("unexpected argv lines: %q", lines)
+	}
+	if lines[len(lines)-2] != "--" || !strings.HasPrefix(lines[len(lines)-1], "--help") {
+		t.Fatalf("expected '--' separator immediately before option-shaped text, got tail %q", lines[len(lines)-2:])
+	}
+}
+
+func TestKokoroEngineOOMFallback(t *testing.T) {
+	dir := t.TempDir()
+	modelDir := filepath.Join(dir, "kokoro-multi-lang-v1_0")
+	if err := os.MkdirAll(filepath.Join(modelDir, "espeak-ng-data"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ffmpegBin := filepath.Join(dir, "fake-ffmpeg-oom")
+	writeExecutable(t, ffmpegBin, `#!/bin/sh
+set -e
+is_concat=0
+list_file=""
+prev=""
+last=""
+for arg in "$@"; do
+  if [ "$arg" = "concat" ]; then is_concat=1; fi
+  if [ "$prev" = "-i" ]; then list_file="$arg"; fi
+  prev="$arg"
+  last="$arg"
+done
+if [ "$is_concat" = "1" ]; then
+  : > "$last"
+  sed -n "s/^file '\(.*\)'$/\1/p" "$list_file" | while IFS= read -r wav; do
+    cat "$wav" >> "$last"
+  done
+else
+  cat "$list_file" > "$last"
+fi
+`)
+
+	oomMarker := filepath.Join(dir, "oom.fired")
+	callsLog := filepath.Join(dir, "oom_calls.log")
+	kokoroBin := filepath.Join(dir, "fake-kokoro-oom")
+	writeExecutable(t, kokoroBin, `#!/bin/sh
+set -e
+out=""
+text=""
+for arg in "$@"; do
+  case "$arg" in
+    --output-filename=*) out="${arg#--output-filename=}" ;;
+  esac
+  text="$arg"
+done
+base="$(basename "$out")"
+echo "$base" >> "`+callsLog+`"
+if [ "$base" = "part-0001.wav" ] && [ ! -f "`+oomMarker+`" ]; then
+  : > "`+oomMarker+`"
+  printf "PARTIAL" > "$out"
+  kill -9 $$
+fi
+if [ "$base" = "part-0000.wav" ]; then
+  printf "[%s]" "$text" > "$out"
+  exit 0
+fi
+sleep 0.05
+printf "[%s]" "$text" > "$out"
+`)
+
+	pad := func(label string) string {
+		return label + " " + strings.Repeat("word ", 55) + "end."
+	}
+	p0, p1, p2 := pad("Alpha."), pad("Beta."), pad("Gamma.")
+	eng := &KokoroEngine{
+		Bin:          kokoroBin,
+		ModelDir:     modelDir,
+		Speed:        1.0,
+		Threads:      2,
+		Concurrency:  2,
+		FFmpegBin:    ffmpegBin,
+		DefaultVoice: DefaultKokoroVoice,
+	}
+
+	res, err := eng.Synthesize(context.Background(), strings.Join([]string{p0, p1, p2}, "\n\n"), "af_heart")
+	if err != nil {
+		t.Fatalf("expected OOM sequential fallback to succeed, got: %v", err)
+	}
+	got, err := io.ReadAll(res.Reader)
+	_ = res.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "[" + p0 + "][" + p1 + "][" + p2 + "]"
+	if string(got) != want {
+		t.Fatalf("fallback output mismatch:\n got: %q\nwant: %q", string(got), want)
+	}
+	if _, err := os.Stat(oomMarker); err != nil {
+		t.Fatal("expected OOM fault to have triggered once")
+	}
+}

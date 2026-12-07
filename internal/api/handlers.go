@@ -24,7 +24,11 @@ import (
 	"github.com/tvaroska/podcaster/internal/store"
 )
 
-const maxBody = 8 << 20 // 8 MiB JSON body (allows up to 5 MiB base64 inline image)
+const (
+	maxBody           = 8 << 20 // 8 MiB JSON body (allows up to 5 MiB base64 inline image)
+	feedPageSize      = 100
+	coverWriteTimeout = 15 * time.Second
+)
 
 type Handler struct {
 	App   *app.App
@@ -110,20 +114,25 @@ func (h *Handler) readyz(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
 }
 
-func principalOrAdmin(ctx context.Context) auth.Principal {
-	if p, ok := auth.PrincipalFrom(ctx); ok && p.Role != "" {
-		return p
+func requirePrincipal(w http.ResponseWriter, r *http.Request) (auth.Principal, bool) {
+	p, ok := auth.PrincipalFrom(r.Context())
+	if !ok || (p.Role != auth.RoleAdmin && p.Role != auth.RoleDefaultSubmitter && p.Role != auth.RolePodcastSubmitter) {
+		writeJSON(w, http.StatusUnauthorized, errorBody("missing authenticated principal"))
+		return auth.Principal{}, false
 	}
-	return auth.Principal{Role: auth.RoleAdmin}
+	return p, true
 }
 
 func (h *Handler) createEpisode(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	var in episode.CreateInput
 	if err := decodeJSON(r, &in); err != nil {
 		writeJSON(w, http.StatusBadRequest, errorBody("invalid json: "+err.Error()))
 		return
 	}
-	p := principalOrAdmin(r.Context())
 	podcastID := strings.ToLower(strings.TrimSpace(in.PodcastID))
 	switch p.Role {
 	case auth.RoleDefaultSubmitter:
@@ -144,7 +153,10 @@ func (h *Handler) createEpisode(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) createPodcastEpisode(w http.ResponseWriter, r *http.Request) {
 	pathID := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin && !(p.Role == auth.RolePodcastSubmitter && p.PodcastID == pathID) {
 		writeError(w, http.StatusForbidden, "forbidden", "not authorized to publish to this podcast", "podcast_id")
 		return
@@ -165,15 +177,22 @@ func (h *Handler) createPodcastEpisode(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) enqueueEpisode(w http.ResponseWriter, r *http.Request, in episode.CreateInput) {
 	ep, err := h.App.CreateEpisode(r.Context(), in)
+	deferred := false
 	if err != nil {
-		var ve *episode.ValidationError
-		if errors.As(err, &ve) {
-			writeJSON(w, http.StatusUnprocessableEntity, errorBody(ve.Error()))
+		var de *app.DeferredEnqueueError
+		if errors.As(err, &de) && ep != nil {
+			h.logger().Warn("create episode enqueue deferred", "episode_id", ep.ID, "err", de.Err)
+			deferred = true
+		} else {
+			var ve *episode.ValidationError
+			if errors.As(err, &ve) {
+				writeJSON(w, http.StatusUnprocessableEntity, errorBody(ve.Error()))
+				return
+			}
+			h.logger().Error("create episode", "err", err)
+			writeJSON(w, http.StatusInternalServerError, errorBody("failed to enqueue episode"))
 			return
 		}
-		h.logger().Error("create episode", "err", err)
-		writeJSON(w, http.StatusInternalServerError, errorBody("failed to enqueue episode"))
-		return
 	}
 	body := map[string]any{
 		"episode_id": ep.ID,
@@ -183,11 +202,17 @@ func (h *Handler) enqueueEpisode(w http.ResponseWriter, r *http.Request, in epis
 	if ep.PodcastID != "" {
 		body["podcast_id"] = ep.PodcastID
 	}
+	if deferred {
+		body["deferred"] = true
+	}
 	writeJSON(w, http.StatusAccepted, body)
 }
 
 func (h *Handler) createPodcast(w http.ResponseWriter, r *http.Request) {
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "admin key required to create podcasts", "")
 		return
@@ -216,7 +241,10 @@ func (h *Handler) createPodcast(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) listPodcasts(w http.ResponseWriter, r *http.Request) {
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin {
 		writeError(w, http.StatusForbidden, "forbidden", "admin key required to list podcasts", "")
 		return
@@ -236,7 +264,10 @@ func (h *Handler) listPodcasts(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) getPodcast(w http.ResponseWriter, r *http.Request) {
 	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin && !(p.Role == auth.RolePodcastSubmitter && p.PodcastID == id) {
 		writeError(w, http.StatusForbidden, "forbidden", "not authorized to view this podcast", "")
 		return
@@ -256,7 +287,10 @@ func (h *Handler) getPodcast(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) updatePodcast(w http.ResponseWriter, r *http.Request) {
 	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin && !(p.Role == auth.RolePodcastSubmitter && p.PodcastID == id) {
 		writeError(w, http.StatusForbidden, "forbidden", "not authorized to update this podcast", "")
 		return
@@ -286,7 +320,10 @@ func (h *Handler) updatePodcast(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) rotatePodcast(w http.ResponseWriter, r *http.Request) {
 	id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	if p.Role != auth.RoleAdmin && !(p.Role == auth.RolePodcastSubmitter && p.PodcastID == id) {
 		writeError(w, http.StatusForbidden, "forbidden", "not authorized to rotate credentials for this podcast", "")
 		return
@@ -364,7 +401,10 @@ func (h *Handler) listEpisodes(w http.ResponseWriter, r *http.Request) {
 		Limit:       limit,
 		Offset:      offset,
 	}
-	p := principalOrAdmin(r.Context())
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	switch p.Role {
 	case auth.RoleDefaultSubmitter:
 		if filter.PodcastID != "" {
@@ -416,6 +456,10 @@ func (h *Handler) listEpisodes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) getEpisode(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	id := r.PathValue("id")
 	ep, err := h.App.Store.Get(r.Context(), id)
 	if err != nil {
@@ -427,7 +471,6 @@ func (h *Handler) getEpisode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errorBody("failed to load episode"))
 		return
 	}
-	p := principalOrAdmin(r.Context())
 	if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 		writeError(w, http.StatusForbidden, "forbidden", "default submit key cannot access user podcast episode", "")
 		return
@@ -440,6 +483,10 @@ func (h *Handler) getEpisode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) updateEpisode(w http.ResponseWriter, r *http.Request) {
+	p, ok := requirePrincipal(w, r)
+	if !ok {
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
 	ep, err := h.App.Store.Get(r.Context(), id)
 	if err != nil {
@@ -451,7 +498,6 @@ func (h *Handler) updateEpisode(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, errorBody("failed to load episode"))
 		return
 	}
-	p := principalOrAdmin(r.Context())
 	if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 		writeError(w, http.StatusForbidden, "forbidden", "default submit key cannot update user podcast episode", "")
 		return
@@ -550,11 +596,27 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 	} else {
 		filter.OnlyDefault = true
 	}
-	list, err := h.App.Store.List(r.Context(), filter)
-	if err != nil {
-		h.logger().Error("feed list", "err", err)
-		http.Error(w, "feed unavailable", http.StatusInternalServerError)
-		return
+	var list []*episode.Episode
+	seen := make(map[string]struct{})
+	for offset := 0; ; offset += feedPageSize {
+		filter.Limit = feedPageSize
+		filter.Offset = offset
+		page, err := h.App.Store.List(r.Context(), filter)
+		if err != nil {
+			h.logger().Error("feed list", "err", err)
+			http.Error(w, "feed unavailable", http.StatusInternalServerError)
+			return
+		}
+		for _, ep := range page {
+			if _, dup := seen[ep.ID]; dup {
+				continue
+			}
+			seen[ep.ID] = struct{}{}
+			list = append(list, ep)
+		}
+		if len(page) < feedPageSize {
+			break
+		}
 	}
 	body, err := rss.Build(ch, list, opt)
 	if err != nil {
@@ -698,13 +760,18 @@ var coverModTime = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
 func (h *Handler) cover(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/p/") {
 		if id := strings.ToLower(strings.TrimSpace(r.PathValue("id"))); id != "" && h.App != nil && h.App.Storage != nil {
-			if rc, err := h.App.Storage.Open(r.Context(), cover.PodcastCoverKey(id)); err == nil {
-				data, readErr := io.ReadAll(rc)
-				_ = rc.Close()
-				if readErr == nil && len(data) > 0 {
-					h.serveCoverBytes(w, r, data, rc.Stat().LastModified)
+			obj, err := h.App.Storage.Open(r.Context(), cover.PodcastCoverKey(id))
+			if err == nil {
+				defer obj.Close()
+				if obj.Stat().Size > 0 {
+					h.serveCoverObject(w, r, obj)
 					return
 				}
+			} else if !errors.Is(err, storage.ErrNotFound) {
+				h.logger().Error("open podcast cover", "podcast_id", id, "err", err)
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
+				return
 			}
 		}
 	}
@@ -738,16 +805,62 @@ func (h *Handler) episodeCover(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.App.Storage != nil {
-		if rc, err := h.App.Storage.Open(r.Context(), cover.EpisodeCoverKey(ep.ID)); err == nil {
-			data, readErr := io.ReadAll(rc)
-			_ = rc.Close()
-			if readErr == nil && len(data) > 0 {
-				h.serveCoverBytes(w, r, data, rc.Stat().LastModified)
+		obj, err := h.App.Storage.Open(r.Context(), cover.EpisodeCoverKey(ep.ID))
+		if err == nil {
+			defer obj.Close()
+			if obj.Stat().Size > 0 {
+				h.serveCoverObject(w, r, obj)
+				return
+			}
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			h.logger().Error("open episode cover", "episode_id", ep.ID, "err", err)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
+			return
+		}
+	}
+	h.cover(w, r)
+}
+
+func setCoverWriteDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(coverWriteTimeout))
+}
+
+func (h *Handler) serveCoverObject(w http.ResponseWriter, r *http.Request, obj storage.Object) {
+	meta := obj.Stat()
+	ct := meta.ContentType
+	if ct == "" || ct == "application/octet-stream" {
+		ct = "image/png"
+		if r.Method != http.MethodHead {
+			var sniff [512]byte
+			n, err := obj.Read(sniff[:])
+			if err != nil && !errors.Is(err, io.EOF) {
+				h.logger().Error("sniff cover", "key", meta.Key, "err", err)
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if n > 0 {
+				if detected := http.DetectContentType(sniff[:n]); detected != "" && detected != "application/octet-stream" {
+					ct = detected
+				}
+			}
+			if _, err := obj.Seek(0, io.SeekStart); err != nil {
+				h.logger().Error("rewind cover", "key", meta.Key, "err", err)
+				w.Header().Set("Cache-Control", "no-store")
+				http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
 				return
 			}
 		}
 	}
-	h.cover(w, r)
+	mod := meta.LastModified
+	if mod.IsZero() {
+		mod = coverModTime
+	}
+	setCoverWriteDeadline(w)
+	w.Header().Set("Content-Type", ct)
+	w.Header().Set("Cache-Control", "public, max-age=86400")
+	http.ServeContent(w, r, "cover.png", mod, obj)
 }
 
 func (h *Handler) serveCoverBytes(w http.ResponseWriter, r *http.Request, data []byte, mod time.Time) {
@@ -760,6 +873,7 @@ func (h *Handler) serveCoverBytes(w http.ResponseWriter, r *http.Request, data [
 	if mod.IsZero() {
 		mod = coverModTime
 	}
+	setCoverWriteDeadline(w)
 	w.Header().Set("Content-Type", ct)
 	w.Header().Set("Cache-Control", "public, max-age=86400")
 	http.ServeContent(w, r, "cover.png", mod, bytes.NewReader(data))

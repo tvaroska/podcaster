@@ -11,16 +11,19 @@ import (
 
 func TestLocalDispatcher(t *testing.T) {
 	var n atomic.Int32
+	done := make(chan struct{})
 	d := NewLocal(func(ctx context.Context, id string) error {
 		if id != "ep_1" {
 			t.Errorf("id %s", id)
 		}
 		n.Add(1)
+		close(done)
 		return nil
 	}, 1, time.Second, nil)
 	if err := d.Enqueue(context.Background(), "ep_1"); err != nil {
 		t.Fatal(err)
 	}
+	<-done
 	d.Close()
 	if n.Load() != 1 {
 		t.Fatalf("processed %d", n.Load())
@@ -113,5 +116,47 @@ func TestLocalDispatcherConcurrentClose(t *testing.T) {
 		}()
 		wg.Wait()
 		d.Close()
+	}
+}
+
+func TestLocalDispatcherCloseCancelsInFlight(t *testing.T) {
+	started := make(chan string, 2)
+	var processed []string
+	var mu sync.Mutex
+	var canceled atomic.Bool
+
+	d := NewLocalWithQueueSize(func(ctx context.Context, id string) error {
+		mu.Lock()
+		processed = append(processed, id)
+		mu.Unlock()
+		started <- id
+		<-ctx.Done()
+		canceled.Store(true)
+		return ctx.Err()
+	}, 1, 4, 30*time.Second, nil)
+	d.SetShutdownGrace(40 * time.Millisecond)
+
+	if err := d.Enqueue(context.Background(), "ep_running"); err != nil {
+		t.Fatal(err)
+	}
+	<-started
+	if err := d.Enqueue(context.Background(), "ep_queued_left_pending"); err != nil {
+		t.Fatal(err)
+	}
+
+	start := time.Now()
+	d.Close()
+	elapsed := time.Since(start)
+
+	if !canceled.Load() {
+		t.Fatal("expected in-flight job context to be canceled by Close")
+	}
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected Close to return after grace period, took %v", elapsed)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(processed) != 1 || processed[0] != "ep_running" {
+		t.Fatalf("expected queued episode to remain unstarted, processed=%v", processed)
 	}
 }

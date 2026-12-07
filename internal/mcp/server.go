@@ -20,11 +20,14 @@ import (
 
 const Version = "0.4.0"
 
-func principalOrAdmin(ctx context.Context) auth.Principal {
-	if p, ok := auth.PrincipalFrom(ctx); ok && p.Role != "" {
-		return p
+var errMissingPrincipal = errors.New("unauthorized: missing authenticated principal")
+
+func principalFromContext(ctx context.Context) (auth.Principal, error) {
+	p, ok := auth.PrincipalFrom(ctx)
+	if !ok || (p.Role != auth.RoleAdmin && p.Role != auth.RoleDefaultSubmitter && p.Role != auth.RolePodcastSubmitter) {
+		return auth.Principal{}, errMissingPrincipal
 	}
-	return auth.Principal{Role: auth.RoleAdmin}
+	return p, nil
 }
 
 type publishInput struct {
@@ -93,8 +96,8 @@ type createPodcastInput struct {
 	Description string `json:"description,omitempty" jsonschema:"Optional RSS description"`
 	Author      string `json:"author,omitempty" jsonschema:"Optional itunes:author"`
 	ImageURL    string `json:"image_url,omitempty" jsonschema:"Optional custom podcast cover icon (http://, https://, or data:image/(png|jpeg);base64,...)"`
-	Password    string `json:"password,omitempty" jsonschema:"Optional custom listener Basic-auth password (generated if omitted)"`
-	Token       string `json:"token,omitempty" jsonschema:"Optional custom listener enclosure/feed token (defaults to password if password is set, or generated if omitted)"`
+	Password    string `json:"password,omitempty" jsonschema:"Optional custom listener Basic-auth password (8-256 chars, generated if omitted)"`
+	Token       string `json:"token,omitempty" jsonschema:"Optional custom listener enclosure/feed token (8-256 chars, independently generated if omitted)"`
 }
 
 // CreatePodcastOutput is the output of create_podcast, update_podcast, get_podcast, rotate_podcast_credentials, and items in list_podcasts.
@@ -232,7 +235,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		Name:        "publish_agent_update",
 		Description: "Queue a new private podcast episode. The text is synthesized to audio asynchronously and appears in the authenticated RSS feed once READY.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in publishInput) (*mcpsdk.CallToolResult, PublishOutput, error) {
-		p := principalOrAdmin(ctx)
+		p, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, PublishOutput{}, nil
+		}
 		podcastID := strings.ToLower(strings.TrimSpace(in.PodcastID))
 		switch p.Role {
 		case auth.RoleDefaultSubmitter:
@@ -262,15 +271,21 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			Chapters:    in.Chapters,
 			PodcastID:   in.PodcastID,
 		})
+		msg := "Batch job initialized. Episode will appear in the feed once synthesis completes."
 		if err != nil {
-			var ve *episode.ValidationError
-			if errors.As(err, &ve) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-				}, PublishOutput{}, nil
+			var de *app.DeferredEnqueueError
+			if errors.As(err, &de) && ep != nil {
+				msg = "Episode queued; synthesis dispatch deferred for automatic retry."
+			} else {
+				var ve *episode.ValidationError
+				if errors.As(err, &ve) {
+					return &mcpsdk.CallToolResult{
+						IsError: true,
+						Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
+					}, PublishOutput{}, nil
+				}
+				return nil, PublishOutput{}, err
 			}
-			return nil, PublishOutput{}, err
 		}
 		handle := toTaskHandle(ep)
 		out := PublishOutput{
@@ -278,7 +293,7 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			EpisodeID: ep.ID,
 			PodcastID: ep.PodcastID,
 			CreatedAt: ep.CreatedAt.UTC().Format(time.RFC3339),
-			Message:   "Batch job initialized. Episode will appear in the feed once synthesis completes.",
+			Message:   msg,
 			Task:      &handle,
 		}
 		body, _ := json.Marshal(out)
@@ -294,7 +309,14 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		Name:        "create_podcast",
 		Description: "Create a private show for one listener. Returns unique Basic-auth credentials and a subscribe URL. Episodes published with this podcast_id appear only on that feed.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in createPodcastInput) (*mcpsdk.CallToolResult, CreatePodcastOutput, error) {
-		if p := principalOrAdmin(ctx); p.Role != auth.RoleAdmin {
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, CreatePodcastOutput{}, nil
+		}
+		if pr.Role != auth.RoleAdmin {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: admin key required to create podcasts"}},
@@ -332,6 +354,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		Name:        "get_episode_status",
 		Description: "Look up the processing status of a previously queued episode.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in statusInput) (*mcpsdk.CallToolResult, GetStatusOutput, error) {
+		p, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, GetStatusOutput{}, nil
+		}
 		id := strings.TrimSpace(in.EpisodeID)
 		if id == "" {
 			return &mcpsdk.CallToolResult{
@@ -349,7 +378,6 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			}
 			return nil, GetStatusOutput{}, err
 		}
-		p := principalOrAdmin(ctx)
 		if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
@@ -384,7 +412,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			Limit:       limit,
 			Offset:      in.Offset,
 		}
-		p := principalOrAdmin(ctx)
+		p, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, ListEpisodesOutput{}, nil
+		}
 		switch p.Role {
 		case auth.RoleDefaultSubmitter:
 			if filter.PodcastID != "" {
@@ -422,7 +456,14 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		Name:        "list_podcasts",
 		Description: "List all private podcast shows and their feed URLs and credentials.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, _ listPodcastsInput) (*mcpsdk.CallToolResult, ListPodcastsOutput, error) {
-		if p := principalOrAdmin(ctx); p.Role != auth.RoleAdmin {
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, ListPodcastsOutput{}, nil
+		}
+		if pr.Role != auth.RoleAdmin {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: admin key required to list podcasts"}},
@@ -457,7 +498,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast_id is required"}},
 			}, CreatePodcastOutput{}, nil
 		}
-		pr := principalOrAdmin(ctx)
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, CreatePodcastOutput{}, nil
+		}
 		if pr.Role != auth.RoleAdmin && !(pr.Role == auth.RolePodcastSubmitter && pr.PodcastID == id) {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
@@ -495,7 +542,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast_id is required"}},
 			}, CreatePodcastOutput{}, nil
 		}
-		pr := principalOrAdmin(ctx)
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, CreatePodcastOutput{}, nil
+		}
 		if pr.Role != auth.RoleAdmin && !(pr.Role == auth.RolePodcastSubmitter && pr.PodcastID == id) {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
@@ -549,7 +602,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast_id is required"}},
 			}, CreatePodcastOutput{}, nil
 		}
-		pr := principalOrAdmin(ctx)
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, CreatePodcastOutput{}, nil
+		}
 		if pr.Role != auth.RoleAdmin && !(pr.Role == auth.RolePodcastSubmitter && pr.PodcastID == id) {
 			return &mcpsdk.CallToolResult{
 				IsError: true,
@@ -590,6 +649,13 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		Name:        "update_episode",
 		Description: "Update an existing episode's metadata (title, description, category, image_url, and/or chapters) without re-running audio synthesis.",
 	}, func(ctx context.Context, _ *mcpsdk.CallToolRequest, in updateEpisodeInput) (*mcpsdk.CallToolResult, GetStatusOutput, error) {
+		pr, err := principalFromContext(ctx)
+		if err != nil {
+			return &mcpsdk.CallToolResult{
+				IsError: true,
+				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
+			}, GetStatusOutput{}, nil
+		}
 		id := strings.TrimSpace(in.EpisodeID)
 		if id == "" {
 			id = strings.TrimSpace(in.ID)
@@ -610,7 +676,6 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			}
 			return nil, GetStatusOutput{}, err
 		}
-		pr := principalOrAdmin(ctx)
 		if pr.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 			return &mcpsdk.CallToolResult{
 				IsError: true,

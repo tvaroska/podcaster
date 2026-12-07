@@ -29,12 +29,14 @@ set -a && source .env && set +a
 | `STORAGE_BACKEND` | `local` | `local` or `gcs` |
 | `LOCAL_DATA_DIR` | `data` | Root for local audio objects |
 | `GCS_BUCKET` | — | Private bucket for enclosures |
-| `JOB_BACKEND` | `local` | `local` (in-process) or `cloudrun` |
+| `JOB_BACKEND` | `local` | `local` (in-process), `cloudrun`, or `noop` (persist `PENDING` without dispatching) |
 | `CLOUD_RUN_JOB_NAME` | — | Job name used by the control plane. Do **not** set `CLOUD_RUN_JOB` on a Cloud Run **Service** — the platform reserves that name and the deploy is rejected. |
 | `CLOUD_RUN_REGION` | `us-central1` | Job region |
 | `EPISODE_ID` | — | Target episode ID required by `cmd/worker` (injected as an override by `CloudRunDispatcher`) |
 | `CLOUD_RUN_TASK_ATTEMPT` | `0` | Set automatically by Cloud Run Jobs; when `> 0`, allows the worker to reclaim a stranded `PROCESSING` episode on retry |
 | `WORKER_TIMEOUT` | `30m` | Per-episode synthesis deadline |
+| `WORKER_MAX_RETRIES` | `1` | Cloud Run Job retry count; keeps `PROCESSING` while `attempt < maxRetries` and sets reconcile cutoff to `(maxRetries + 1) × WORKER_TIMEOUT` from `claimed_at` |
+| `RECONCILE_INTERVAL` | `5m` | Periodic interval for background `App.Reconcile` sweeps (runs once on startup, then every interval; `<= 0` disables ticker) |
 | `SHUTDOWN_TIMEOUT` | `25s` | HTTP graceful shutdown |
 | `TTS_ENGINE` | `mock` | `mock` (embedded beep), `kokoro` (Kokoro-82M via `sherpa-onnx`), or `piper` |
 | `KOKORO_BIN` | `sherpa-onnx-offline-tts` | `sherpa-onnx` executable (worker image sets `/opt/sherpa-onnx/bin/sherpa-onnx-offline-tts`) |
@@ -344,7 +346,7 @@ https://FEED_USERNAME:FEED_PASSWORD@HOST/podcast.xml
 | Deploy: `iam.allowedPolicyMemberDomains` | Org blocks `allUsers`. `--no-invoker-iam-check`. |
 | Public `GET /healthz` is HTML 404 | GFE reserved path. Use `/readyz`. |
 | Ingest 202, episode stuck `QUEUED` | Job missing, SA missing `jobsExecutorWithOverrides` or `serviceAccountUser` on itself, or job logs show a crash. |
-| Ingest 202, stuck `PROCESSING` | Worker died after CAS. Reconcile only runs on **service process start**; `--min-instances=0` waits for the next cold start. |
+| Ingest 202, stuck `PROCESSING` | Worker died after CAS. Reconcile runs on service start and every `RECONCILE_INTERVAL` (default `5m`), resetting `PROCESSING` after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at`. |
 | Per-user feed 500 `FAILED_PRECONDITION` | `podcast_id` Firestore indexes not `READY`. |
 | RSS links 404 / wrong host | `PUBLIC_BASE_URL` is not the hostname in the subscribe URL. |
 | Audio 200 but slow / disconnects | Signed URL IAM failed; service is proxying. Grant `iam.serviceAccountTokenCreator` on the runtime SA. |
@@ -354,7 +356,7 @@ https://FEED_USERNAME:FEED_PASSWORD@HOST/podcast.xml
 ### Operational notes
 
 - **Ingest → Job is not a queue.** Each `POST /v1/episodes` is a synchronous `jobs.run` RPC. Batch publishes can hit Cloud Run Jobs concurrency quotas (default 100). There is no DLQ.
-- **Reconcile only runs on service process start.** With `--min-instances=0` a crash-stranded `PROCESSING` row waits until the next cold start.
+- **Reconcile runs on service start and periodically (`RECONCILE_INTERVAL`, default `5m`).** Under `JOB_BACKEND=cloudrun`, stranded `PROCESSING` rows reset after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at`, and deferred-enqueue `PENDING` rows retry on the next tick. With `--min-instances=0`, recovery waits until the next instance starts.
 - **Feed tokens are embedded in every enclosure URL.** Sharing one episode link leaks that show's listener token. Treat subscribe URLs as secrets, and rotate a compromised listener `password`/`token` via `POST /v1/podcasts/{id}/rotate` (or MCP `rotate_podcast_credentials`).
 - **Listener passwords live in Firestore/SQLite** on the `podcasts` document (plaintext). Anyone with `roles/datastore.user` can read them. Default-show secrets are in Secret Manager.
 - **Do not reuse `dev-agent-key` / `podcast`/`podcast`.** The process will start with them on Firestore/GCS.

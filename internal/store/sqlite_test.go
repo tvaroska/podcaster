@@ -316,7 +316,7 @@ VALUES ('legacy-show', 'Legacy Show', 'Desc', 'Author', 'legacy-show', 'pw', 'to
 			}
 		}
 	}
-	assertHasCols("episodes", []string{"podcast_id", "description", "image_url", "chapters_json"})
+	assertHasCols("episodes", []string{"podcast_id", "description", "image_url", "chapters_json", "claimed_at"})
 	assertHasCols("podcasts", []string{"submit_key", "image_url"})
 
 	// Verify legacy rows read cleanly with expected defaults.

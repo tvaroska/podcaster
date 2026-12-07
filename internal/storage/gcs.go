@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"time"
@@ -45,7 +46,7 @@ func (s *GCS) Open(ctx context.Context, key string) (Object, error) {
 	h := s.obj(key)
 	attrs, err := h.Attrs(ctx)
 	if err != nil {
-		if err == gcs.ErrObjectNotExist {
+		if errors.Is(err, gcs.ErrObjectNotExist) {
 			return nil, ErrNotFound
 		}
 		return nil, err
@@ -64,7 +65,7 @@ func (s *GCS) Open(ctx context.Context, key string) (Object, error) {
 
 func (s *GCS) Delete(ctx context.Context, key string) error {
 	err := s.obj(key).Delete(ctx)
-	if err == gcs.ErrObjectNotExist {
+	if errors.Is(err, gcs.ErrObjectNotExist) {
 		return ErrNotFound
 	}
 	return err
@@ -73,7 +74,7 @@ func (s *GCS) Delete(ctx context.Context, key string) error {
 func (s *GCS) Stat(ctx context.Context, key string) (ObjectMeta, error) {
 	attrs, err := s.obj(key).Attrs(ctx)
 	if err != nil {
-		if err == gcs.ErrObjectNotExist {
+		if errors.Is(err, gcs.ErrObjectNotExist) {
 			return ObjectMeta{}, ErrNotFound
 		}
 		return ObjectMeta{}, err

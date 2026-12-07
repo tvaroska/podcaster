@@ -16,6 +16,7 @@ const (
 	BackendLocal       = "local"
 	BackendGCS         = "gcs"
 	BackendCloudRun    = "cloudrun"
+	BackendNoop        = "noop"
 	EngineKokoro       = "kokoro"
 	EnginePiper        = "piper"
 	EngineMock         = "mock"
@@ -42,11 +43,13 @@ type Config struct {
 	LocalDataDir   string
 	GCSBucket      string
 
-	JobBackend      string
-	CloudRunJob     string
-	CloudRunRegion  string
-	WorkerTimeout   time.Duration
-	ShutdownTimeout time.Duration
+	JobBackend        string
+	CloudRunJob       string
+	CloudRunRegion    string
+	WorkerTimeout     time.Duration
+	WorkerMaxRetries  int
+	ReconcileInterval time.Duration
+	ShutdownTimeout   time.Duration
 
 	TTSEngine         string
 	KokoroBin         string
@@ -105,6 +108,8 @@ func FromEnv() (*Config, error) {
 		CloudRunJob:        first(os.Getenv("CLOUD_RUN_JOB_NAME"), os.Getenv("CLOUD_RUN_JOB")),
 		CloudRunRegion:     env("CLOUD_RUN_REGION", "us-central1"),
 		WorkerTimeout:      envDuration("WORKER_TIMEOUT", 30*time.Minute),
+		WorkerMaxRetries:   envInt("WORKER_MAX_RETRIES", 1),
+		ReconcileInterval:  envDuration("RECONCILE_INTERVAL", 5*time.Minute),
 		ShutdownTimeout:    envDuration("SHUTDOWN_TIMEOUT", 25*time.Second),
 		TTSEngine:          strings.ToLower(env("TTS_ENGINE", EngineMock)),
 		KokoroBin:          env("KOKORO_BIN", "sherpa-onnx-offline-tts"),
@@ -216,13 +221,13 @@ func (c *Config) Validate() error {
 		return fmt.Errorf("unknown STORAGE_BACKEND %q (local|gcs)", c.StorageBackend)
 	}
 	switch c.JobBackend {
-	case BackendLocal:
+	case BackendLocal, BackendNoop:
 	case BackendCloudRun:
 		if c.CloudRunJob == "" || c.GCPProject == "" {
 			return fmt.Errorf("CLOUD_RUN_JOB_NAME and GCP_PROJECT are required when JOB_BACKEND=cloudrun")
 		}
 	default:
-		return fmt.Errorf("unknown JOB_BACKEND %q (local|cloudrun)", c.JobBackend)
+		return fmt.Errorf("unknown JOB_BACKEND %q (local|cloudrun|noop)", c.JobBackend)
 	}
 	switch c.TTSEngine {
 	case EngineKokoro, EnginePiper, EngineMock:

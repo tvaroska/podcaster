@@ -21,3 +21,5 @@ if [[ $# -eq 0 ]]; then
 else
   go test -race "$@"
 fi
+CGO_ENABLED=0 go build -o /dev/null ./cmd/server
+CGO_ENABLED=0 go build -o /dev/null ./cmd/worker

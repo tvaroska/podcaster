@@ -22,6 +22,21 @@ import (
 	"github.com/tvaroska/podcaster/internal/worker"
 )
 
+const enqueueFailurePrefix = "failed to enqueue synthesis job: "
+
+// DeferredEnqueueError indicates the episode was persisted in PENDING status but
+// immediate job dispatch failed; Reconcile will re-enqueue it automatically.
+type DeferredEnqueueError struct {
+	EpisodeID string
+	Err       error
+}
+
+func (e *DeferredEnqueueError) Error() string {
+	return fmt.Sprintf("enqueue job (deferred for %s): %v", e.EpisodeID, e.Err)
+}
+
+func (e *DeferredEnqueueError) Unwrap() error { return e.Err }
+
 // App is the control-plane core shared by REST and MCP.
 type App struct {
 	Cfg      *config.Config
@@ -103,10 +118,20 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 		return nil, fmt.Errorf("persist episode: %w", err)
 	}
 	if err := a.Jobs.Enqueue(ctx, ep.ID); err != nil {
+		msg := enqueueFailurePrefix + err.Error()
 		ep.Status = episode.StatusPending
-		ep.ErrorMessage = "failed to enqueue synthesis job: " + err.Error()
-		_ = a.Store.Update(ctx, ep)
-		return nil, fmt.Errorf("enqueue job: %w", err)
+		ep.ErrorMessage = msg
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		var errSkipUpdate = errors.New("episode already transitioned")
+		_, _ = a.Store.MutateEpisode(saveCtx, ep.ID, func(cur *episode.Episode) error {
+			if cur.Status != episode.StatusPending {
+				return errSkipUpdate
+			}
+			cur.ErrorMessage = msg
+			return nil
+		})
+		return ep, &DeferredEnqueueError{EpisodeID: ep.ID, Err: err}
 	}
 	a.logger().Info("episode queued", "episode_id", ep.ID, "title", ep.Title, "podcast_id", ep.PodcastID)
 	return ep, nil
@@ -278,8 +303,6 @@ func (a *App) CreatePodcast(ctx context.Context, in podcast.CreateInput) (*podca
 	}
 	if in.Token != "" {
 		token = in.Token
-	} else if in.Password != "" {
-		token = in.Password
 	}
 	submitKey, err := podcast.NewSubmitKey()
 	if err != nil {
@@ -347,36 +370,50 @@ func (a *App) UpdatePodcast(ctx context.Context, id string, in podcast.UpdateInp
 	if err := podcast.ValidateUpdate(in); err != nil {
 		return nil, err
 	}
-	p, err := a.Store.GetPodcast(ctx, id)
-	if err != nil {
-		return nil, err
-	}
-	if in.Title != nil {
-		p.Title = *in.Title
-	}
-	if in.Description != nil {
-		p.Description = *in.Description
-	}
-	if in.Author != nil {
-		p.Author = *in.Author
-	}
-	if in.ImageURL != nil {
-		imageURL := *in.ImageURL
-		if cover.IsInlineDataURI(imageURL) {
-			data, ct, err := cover.DecodeInlineDataURI(imageURL)
-			if err != nil {
-				return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
-			}
-			if a.Storage != nil {
-				if err := a.Storage.Put(ctx, cover.PodcastCoverKey(p.ID), bytes.NewReader(data), int64(len(data)), ct); err != nil {
-					return nil, fmt.Errorf("store podcast cover: %w", err)
-				}
-			}
-			imageURL = a.baseURL() + p.CoverPath()
+	var inlineImageData []byte
+	var inlineImageCT string
+	if in.ImageURL != nil && cover.IsInlineDataURI(*in.ImageURL) {
+		data, ct, err := cover.DecodeInlineDataURI(*in.ImageURL)
+		if err != nil {
+			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
 		}
-		p.ImageURL = imageURL
+		inlineImageData = data
+		inlineImageCT = ct
 	}
-	if err := a.Store.UpdatePodcast(ctx, p); err != nil {
+	if len(inlineImageData) > 0 {
+		// Verify existence before writing cover bytes to storage.
+		if _, err := a.Store.GetPodcast(ctx, id); err != nil {
+			return nil, err
+		}
+		if a.Storage != nil {
+			if err := a.Storage.Put(ctx, cover.PodcastCoverKey(id), bytes.NewReader(inlineImageData), int64(len(inlineImageData)), inlineImageCT); err != nil {
+				return nil, fmt.Errorf("store podcast cover: %w", err)
+			}
+		}
+	}
+	p, err := a.Store.MutatePodcast(ctx, id, func(p *podcast.Podcast) error {
+		if in.Title != nil {
+			p.Title = *in.Title
+		}
+		if in.Description != nil {
+			p.Description = *in.Description
+		}
+		if in.Author != nil {
+			p.Author = *in.Author
+		}
+		if in.ImageURL != nil {
+			if len(inlineImageData) > 0 {
+				p.ImageURL = a.baseURL() + p.CoverPath()
+			} else {
+				p.ImageURL = *in.ImageURL
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, store.ErrNotFound
+		}
 		return nil, fmt.Errorf("update podcast: %w", err)
 	}
 	a.logger().Info("podcast updated", "podcast_id", p.ID)
@@ -389,39 +426,58 @@ func (a *App) RotatePodcastCredentials(ctx context.Context, id string, opts podc
 	if id == "" {
 		return nil, &episode.ValidationError{Field: "podcast_id", Message: "podcast_id is required"}
 	}
-	p, err := a.Store.GetPodcast(ctx, id)
-	if err != nil {
-		return nil, err
-	}
 	opts.Password = strings.TrimSpace(opts.Password)
 	opts.Token = strings.TrimSpace(opts.Token)
+	if err := podcast.ValidateRotate(opts); err != nil {
+		return nil, err
+	}
 	if !opts.RotateListener && !opts.RotateSubmitKey && opts.Password == "" && opts.Token == "" {
 		opts.RotateListener = true
 	}
+	var (
+		newPass string
+		newTok  string
+		newSK   string
+		err     error
+	)
 	if opts.RotateListener || opts.Password != "" || opts.Token != "" {
-		pass, tok, err := podcast.NewSecrets()
+		newPass, newTok, err = podcast.NewSecrets()
 		if err != nil {
 			return nil, fmt.Errorf("generate credentials: %w", err)
 		}
-		if opts.Password != "" {
-			p.Password = opts.Password
-		} else if opts.RotateListener {
-			p.Password = pass
-		}
-		if opts.Token != "" {
-			p.Token = opts.Token
-		} else if opts.RotateListener {
-			p.Token = tok
-		}
 	}
 	if opts.RotateSubmitKey {
-		sk, err := podcast.NewSubmitKey()
+		newSK, err = podcast.NewSubmitKey()
 		if err != nil {
 			return nil, fmt.Errorf("generate submit key: %w", err)
 		}
-		p.SubmitKey = sk
 	}
-	if err := a.Store.UpdatePodcast(ctx, p); err != nil {
+	p, err := a.Store.MutatePodcast(ctx, id, func(p *podcast.Podcast) error {
+		if opts.RotateListener || opts.Password != "" || opts.Token != "" {
+			oldPassword := p.Password
+			passwordChanged := false
+			if opts.Password != "" {
+				passwordChanged = opts.Password != oldPassword
+				p.Password = opts.Password
+			} else if opts.RotateListener {
+				passwordChanged = true
+				p.Password = newPass
+			}
+			if opts.Token != "" {
+				p.Token = opts.Token
+			} else if opts.RotateListener || (passwordChanged && p.Token == oldPassword) {
+				p.Token = newTok
+			}
+		}
+		if opts.RotateSubmitKey {
+			p.SubmitKey = newSK
+		}
+		return nil
+	})
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return nil, store.ErrNotFound
+		}
 		return nil, fmt.Errorf("update podcast: %w", err)
 	}
 	a.logger().Info("podcast credentials rotated", "podcast_id", p.ID, "rotate_listener", opts.RotateListener, "rotate_submit_key", opts.RotateSubmitKey)
@@ -467,16 +523,22 @@ func (a *App) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
-	var cutoff time.Time
+	var procCutoff, pendCutoff time.Time
 	if a.Cfg != nil && a.Cfg.JobBackend == config.BackendCloudRun {
 		timeout := a.Cfg.WorkerTimeout
 		if timeout <= 0 {
 			timeout = 30 * time.Minute
 		}
-		cutoff = time.Now().UTC().Add(-timeout)
+		maxRetries := a.Cfg.WorkerMaxRetries
+		if maxRetries < 0 {
+			maxRetries = 0
+		}
+		now := time.Now().UTC()
+		procCutoff = now.Add(-time.Duration(maxRetries+1) * timeout)
+		pendCutoff = now.Add(-timeout)
 	}
 
-	// 1. Recover episodes stuck in PROCESSING (e.g. server crash or unhandled kill)
+	// Recover episodes stuck in PROCESSING after (maxRetries+1) * WorkerTimeout since ClaimedAt.
 	procList, err := a.Store.List(ctx, episode.ListFilter{
 		Status: episode.StatusProcessing,
 		Limit:  100,
@@ -485,7 +547,11 @@ func (a *App) Reconcile(ctx context.Context) error {
 		log.Warn("reconcile: list PROCESSING episodes failed", "err", err)
 	} else {
 		for _, ep := range procList {
-			if !cutoff.IsZero() && !ep.CreatedAt.IsZero() && ep.CreatedAt.After(cutoff) {
+			ref := ep.CreatedAt
+			if ep.ClaimedAt != nil && !ep.ClaimedAt.IsZero() {
+				ref = *ep.ClaimedAt
+			}
+			if !procCutoff.IsZero() && !ref.IsZero() && ref.After(procCutoff) {
 				continue
 			}
 			log.Info("reconcile: resetting stranded PROCESSING episode to PENDING", "episode_id", ep.ID)
@@ -496,7 +562,7 @@ func (a *App) Reconcile(ctx context.Context) error {
 		}
 	}
 
-	// 2. Re-enqueue episodes in PENDING dropped from memory or waiting for synthesis
+	// Re-enqueue PENDING episodes that failed initial enqueue or outlived the staleness cutoff.
 	if a.Jobs != nil {
 		pendList, err := a.Store.List(ctx, episode.ListFilter{
 			Status: episode.StatusPending,
@@ -506,12 +572,34 @@ func (a *App) Reconcile(ctx context.Context) error {
 			log.Warn("reconcile: list PENDING episodes failed", "err", err)
 		} else {
 			for _, ep := range pendList {
-				if !cutoff.IsZero() && !ep.CreatedAt.IsZero() && ep.CreatedAt.After(cutoff) {
+				deferred := strings.HasPrefix(ep.ErrorMessage, enqueueFailurePrefix)
+				ref := ep.CreatedAt
+				if ep.ClaimedAt != nil && !ep.ClaimedAt.IsZero() {
+					ref = *ep.ClaimedAt
+				}
+				if !deferred && !pendCutoff.IsZero() && !ref.IsZero() && ref.After(pendCutoff) {
 					continue
 				}
-				log.Info("reconcile: re-enqueueing PENDING episode", "episode_id", ep.ID)
+				log.Info("reconcile: re-enqueueing PENDING episode", "episode_id", ep.ID, "deferred", deferred)
 				if qerr := a.Jobs.Enqueue(ctx, ep.ID); qerr != nil {
 					log.Warn("reconcile: failed to enqueue episode", "episode_id", ep.ID, "err", qerr)
+					continue
+				}
+				if deferred || !pendCutoff.IsZero() {
+					dispatchedAt := time.Now().UTC()
+					_, _ = a.Store.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
+						if cur.Status != episode.StatusPending {
+							return nil
+						}
+						if deferred && strings.HasPrefix(cur.ErrorMessage, enqueueFailurePrefix) {
+							cur.ErrorMessage = ""
+						}
+						// Stamp fresh window so subsequent periodic ticks do not double-dispatch before claim.
+						if !pendCutoff.IsZero() {
+							cur.ClaimedAt = &dispatchedAt
+						}
+						return nil
+					})
 				}
 			}
 		}
@@ -584,6 +672,7 @@ func OpenWithOptions(ctx context.Context, cfg *config.Config, log *slog.Logger, 
 		Engine:       a.Engine,
 		FFmpegBin:    cfg.FFmpegBin,
 		DefaultVoice: cfg.DefaultVoice,
+		MaxRetries:   cfg.WorkerMaxRetries,
 		Log:          log,
 	}
 
@@ -668,6 +757,8 @@ func (a *App) openDispatcher(ctx context.Context, cfg *config.Config) (job.Dispa
 		d := job.NewLocal(a.Worker.Process, 1, cfg.WorkerTimeout, a.Log)
 		a.localJob = d
 		return d, nil
+	case config.BackendNoop:
+		return job.NoopDispatcher{}, nil
 	case config.BackendCloudRun:
 		return job.NewCloudRun(ctx, cfg.GCPProject, cfg.CloudRunRegion, cfg.CloudRunJob)
 	default:

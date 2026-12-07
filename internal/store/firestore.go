@@ -50,10 +50,16 @@ type fsDoc struct {
 	ContentType     string            `firestore:"content_type"`
 	ErrorMessage    string            `firestore:"error_message"`
 	CreatedAt       time.Time         `firestore:"created_at"`
+	ClaimedAt       *time.Time        `firestore:"claimed_at,omitempty"`
 	PublishedAt     *time.Time        `firestore:"published_at"`
 }
 
 func toDoc(ep *episode.Episode) fsDoc {
+	var claimed *time.Time
+	if ep.ClaimedAt != nil {
+		t := ep.ClaimedAt.UTC()
+		claimed = &t
+	}
 	var pub *time.Time
 	if ep.PublishedAt != nil {
 		t := ep.PublishedAt.UTC()
@@ -80,11 +86,17 @@ func toDoc(ep *episode.Episode) fsDoc {
 		ContentType:     ep.ContentType,
 		ErrorMessage:    ep.ErrorMessage,
 		CreatedAt:       ep.CreatedAt.UTC(),
+		ClaimedAt:       claimed,
 		PublishedAt:     pub,
 	}
 }
 
 func fromDoc(d fsDoc) *episode.Episode {
+	var claimed *time.Time
+	if d.ClaimedAt != nil {
+		t := d.ClaimedAt.UTC()
+		claimed = &t
+	}
 	var pub *time.Time
 	if d.PublishedAt != nil {
 		t := d.PublishedAt.UTC()
@@ -111,6 +123,7 @@ func fromDoc(d fsDoc) *episode.Episode {
 		ContentType:     d.ContentType,
 		ErrorMessage:    d.ErrorMessage,
 		CreatedAt:       d.CreatedAt.UTC(),
+		ClaimedAt:       claimed,
 		PublishedAt:     pub,
 	}
 }
@@ -149,6 +162,10 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 	} else if limit > 100 {
 		limit = 100
 	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
 	q := s.col().Query
 	if f.OnlyDefault {
 		q = q.Where("podcast_id", "==", "")
@@ -156,19 +173,29 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 		q = q.Where("podcast_id", "==", f.PodcastID)
 	}
 	if f.Status != "" {
-		status := f.Status
-		if status == episode.StatusQueued {
-			status = episode.StatusPending
+		q = q.Where("status", "==", string(normalizeStatus(f.Status)))
+	} else if len(f.Statuses) == 1 {
+		q = q.Where("status", "==", string(normalizeStatus(f.Statuses[0])))
+	} else if len(f.Statuses) > 1 {
+		vals := make([]string, len(f.Statuses))
+		for i, st := range f.Statuses {
+			vals[i] = string(normalizeStatus(st))
 		}
-		q = q.Where("status", "==", string(status))
+		q = q.Where("status", "in", vals)
 	}
-	q = q.OrderBy("created_at", firestore.Desc).Limit(limit)
-	if f.Offset > 0 {
-		q = q.Offset(f.Offset)
+	q = q.OrderBy("created_at", firestore.Desc)
+	// When filtering on the cancelled: error prefix, stream without Firestore
+	// Limit/Offset so matching rows behind newer siblings are never dropped.
+	if f.Cancelled == nil {
+		q = q.Limit(limit)
+		if offset > 0 {
+			q = q.Offset(offset)
+		}
 	}
 	iter := q.Documents(ctx)
 	defer iter.Stop()
 	var out []*episode.Episode
+	skipped := 0
 	for {
 		snap, err := iter.Next()
 		if err == iterator.Done {
@@ -185,7 +212,19 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 		if f.OnlyDefault && ep.PodcastID != "" {
 			continue
 		}
+		if f.Cancelled != nil {
+			if episode.IsCancelledMessage(ep.ErrorMessage) != *f.Cancelled {
+				continue
+			}
+			if skipped < offset {
+				skipped++
+				continue
+			}
+		}
 		out = append(out, ep)
+		if f.Cancelled != nil && len(out) >= limit {
+			break
+		}
 	}
 	return out, nil
 }
@@ -268,6 +307,10 @@ func (s *Firestore) CompareAndSwapStatus(ctx context.Context, id string, from, t
 			return ErrConflict
 		}
 		d.Status = string(to)
+		if to == episode.StatusProcessing {
+			now := time.Now().UTC()
+			d.ClaimedAt = &now
+		}
 		out = fromDoc(d)
 		return tx.Set(ref, d)
 	})
@@ -376,6 +419,41 @@ func (s *Firestore) UpdatePodcast(ctx context.Context, p *podcast.Podcast) error
 		}
 		return tx.Set(ref, doc)
 	})
+}
+
+func (s *Firestore) MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error) {
+	ref := s.podcasts().Doc(id)
+	var out *podcast.Podcast
+	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
+		out = nil
+		snap, err := tx.Get(ref)
+		if err != nil {
+			if status.Code(err) == codes.NotFound {
+				return ErrNotFound
+			}
+			return err
+		}
+		var existing fsPodcastDoc
+		if err := snap.DataTo(&existing); err != nil {
+			return err
+		}
+		p := podcastFromDoc(existing)
+		origID := p.ID
+		origCreatedAt := p.CreatedAt
+		if err := fn(p); err != nil {
+			out = podcastFromDoc(existing)
+			return err
+		}
+		p.ID = origID
+		p.CreatedAt = origCreatedAt
+		doc := toPodcastDoc(p)
+		if !existing.CreatedAt.IsZero() {
+			doc.CreatedAt = existing.CreatedAt.UTC()
+		}
+		out = podcastFromDoc(doc)
+		return tx.Set(ref, doc)
+	})
+	return out, err
 }
 
 func (s *Firestore) GetPodcastBySubmitKey(ctx context.Context, submitKey string) (*podcast.Podcast, error) {
