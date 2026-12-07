@@ -1,5 +1,9 @@
+.git
 bin/
 data/
 .env
 .env.*
 !.env.example
+*.db
+*.db-wal
+*.db-shm

@@ -22,7 +22,6 @@ type Store interface {
 	Update(ctx context.Context, ep *episode.Episode) error
 	MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error)
 	CompareAndSwapStatus(ctx context.Context, id string, from, to episode.Status) (*episode.Episode, error)
-	Delete(ctx context.Context, id string) error
 
 	CreatePodcast(ctx context.Context, p *podcast.Podcast) error
 	GetPodcast(ctx context.Context, id string) (*podcast.Podcast, error)

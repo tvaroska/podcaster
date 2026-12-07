@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -92,7 +91,7 @@ func TestUnauthorizedFeed(t *testing.T) {
 }
 
 func TestPrincipalContext(t *testing.T) {
-	if _, ok := PrincipalFrom(context.Background()); ok {
+	if _, ok := PrincipalFrom(t.Context()); ok {
 		t.Fatal("expected no principal on empty context")
 	}
 	if _, ok := PrincipalFrom(nil); ok {
@@ -100,7 +99,7 @@ func TestPrincipalContext(t *testing.T) {
 	}
 
 	want := Principal{Role: RolePodcastSubmitter, PodcastID: "alice"}
-	ctx := WithPrincipal(context.Background(), want)
+	ctx := WithPrincipal(t.Context(), want)
 	got, ok := PrincipalFrom(ctx)
 	if !ok {
 		t.Fatal("expected principal in context")

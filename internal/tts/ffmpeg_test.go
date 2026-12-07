@@ -1,7 +1,6 @@
 package tts
 
 import (
-	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -20,7 +19,7 @@ func TestEncodeAndProbe(t *testing.T) {
 		t.Fatalf("decode fixture: %v (%s)", err, out)
 	}
 	mp3 := filepath.Join(dir, "out.mp3")
-	if err := EncodeMP3(context.Background(), "ffmpeg", wav, mp3); err != nil {
+	if err := EncodeMP3(t.Context(), "ffmpeg", wav, mp3); err != nil {
 		t.Fatal(err)
 	}
 	st, err := os.Stat(mp3)
@@ -30,7 +29,7 @@ func TestEncodeAndProbe(t *testing.T) {
 	if st.Size() < 100 {
 		t.Fatalf("tiny mp3: %d", st.Size())
 	}
-	d, err := ProbeDuration(context.Background(), "ffmpeg", mp3)
+	d, err := ProbeDuration(t.Context(), "ffmpeg", mp3)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +45,7 @@ func TestConcatWAV(t *testing.T) {
 		t.Fatal(err)
 	}
 	singleDest := filepath.Join(dir, "single.wav")
-	if err := ConcatWAV(context.Background(), "", []string{w1}, singleDest); err != nil {
+	if err := ConcatWAV(t.Context(), "", []string{w1}, singleDest); err != nil {
 		t.Fatalf("single ConcatWAV failed: %v", err)
 	}
 	got, err := os.ReadFile(singleDest)
@@ -64,7 +63,7 @@ printf "RIFFcombined" > "$last"
 		t.Fatal(err)
 	}
 	multiDest := filepath.Join(dir, "multi.wav")
-	if err := ConcatWAV(context.Background(), fakeFFmpeg, []string{w1, w2}, multiDest); err != nil {
+	if err := ConcatWAV(t.Context(), fakeFFmpeg, []string{w1, w2}, multiDest); err != nil {
 		t.Fatalf("multi ConcatWAV failed: %v", err)
 	}
 	gotMulti, err := os.ReadFile(multiDest)

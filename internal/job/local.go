@@ -9,11 +9,7 @@ import (
 	"time"
 )
 
-var (
-	ErrDispatcherClosed = errors.New("local dispatcher is closed")
-	ErrClosed           = ErrDispatcherClosed
-	ErrQueueFull        = errors.New("job queue is full")
-)
+var ErrDispatcherClosed = errors.New("local dispatcher is closed")
 
 // Processor is the function invoked for each queued episode.
 type Processor func(ctx context.Context, episodeID string) error
@@ -110,34 +106,6 @@ func (d *LocalDispatcher) Enqueue(ctx context.Context, episodeID string) error {
 		return ctx.Err()
 	case <-d.done:
 		return ErrDispatcherClosed
-	}
-}
-
-// TryEnqueue attempts to enqueue without blocking if the queue is full.
-func (d *LocalDispatcher) TryEnqueue(episodeID string) error {
-	episodeID = strings.TrimSpace(episodeID)
-	if episodeID == "" {
-		return ErrEpisodeIDRequired
-	}
-	d.mu.RLock()
-	defer d.mu.RUnlock()
-	if d.closed {
-		return ErrDispatcherClosed
-	}
-
-	select {
-	case <-d.done:
-		return ErrDispatcherClosed
-	default:
-	}
-
-	select {
-	case d.jobs <- episodeID:
-		return nil
-	case <-d.done:
-		return ErrDispatcherClosed
-	default:
-		return ErrQueueFull
 	}
 }
 

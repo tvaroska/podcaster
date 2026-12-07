@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -14,7 +13,7 @@ import (
 )
 
 func TestSQLiteCRUD(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s, err := OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -85,17 +84,10 @@ func TestSQLiteCRUD(t *testing.T) {
 		len(list[0].Chapters) != 1 || list[0].Chapters[0].Title != "Single Chapter" {
 		t.Fatalf("list: %+v", list)
 	}
-
-	if err := s.Delete(ctx, ep.ID); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := s.Get(ctx, ep.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("expected not found after delete, got %v", err)
-	}
 }
 
 func TestSQLitePodcastIsolation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s, err := OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -170,7 +162,7 @@ func TestSQLitePodcastIsolation(t *testing.T) {
 }
 
 func TestSQLiteSubSecondOrderingAndLimitClamp(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	s, err := OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -230,7 +222,7 @@ func TestSQLiteSubSecondOrderingAndLimitClamp(t *testing.T) {
 }
 
 func TestSQLiteLegacySchemaMigrations(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dbPath := filepath.Join(t.TempDir(), "legacy.db")
 
 	// Seed a v0 schema missing all 6 columns added by ensureColumn():

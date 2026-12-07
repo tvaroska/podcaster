@@ -17,7 +17,7 @@ import (
 )
 
 func TestProcessPublishes(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -81,7 +81,7 @@ func TestProcessPublishes(t *testing.T) {
 }
 
 func TestProcessMarksFailed(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -122,7 +122,7 @@ func (failingEngine) Synthesize(context.Context, string, string) (*tts.Result, e
 }
 
 func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -137,7 +137,7 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Terminal StatusFailed must NOT be re-claimed by a subsequent worker call (SG-5).
+	// Terminal StatusFailed must NOT be re-claimed by a subsequent worker call (SG-5).
 	epFailed := &episode.Episode{
 		ID:           "ep_terminal_failed",
 		Title:        "Terminal Failure",
@@ -167,8 +167,8 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 		t.Fatalf("expected terminal FAILED preserved, got %+v", got)
 	}
 
-	// 2. Cloud Run attempt 0 with MaxRetries=1 keeps PROCESSING so REST/MCP stay working,
-	//    then attempt 1 reclaims PROCESSING and publishes READY.
+	// Retry attempt 0 with MaxRetries=1 keeps PROCESSING so REST/MCP stay working,
+	// then attempt 1 reclaims PROCESSING and publishes READY.
 	epRetry := &episode.Episode{
 		ID:         "ep_cloudrun_retry",
 		Title:      "Cloud Run Retry",
@@ -179,8 +179,7 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 	if err := st.Create(ctx, epRetry); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "0")
-	wFail := &Worker{Store: st, Storage: blob, Engine: failingEngine{}, MaxRetries: 1}
+	wFail := &Worker{Store: st, Storage: blob, Engine: failingEngine{}, MaxRetries: 1, TaskAttempt: 0}
 	if err := wFail.Process(ctx, epRetry.ID); err == nil {
 		t.Fatal("expected attempt 0 error")
 	}
@@ -191,8 +190,8 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 	if mid.Status != episode.StatusProcessing {
 		t.Fatalf("expected attempt 0 to stay PROCESSING while retry pending, got %s", mid.Status)
 	}
-	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "1")
 	w.MaxRetries = 1
+	w.TaskAttempt = 1
 	if err := w.Process(ctx, epRetry.ID); err != nil {
 		t.Fatalf("expected attempt 1 reclaim to succeed, got: %v", err)
 	}
@@ -204,7 +203,7 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 		t.Fatalf("expected READY after retry reclaim, got %s", done.Status)
 	}
 
-	// 3. Final Cloud Run attempt (attempt 1 with MaxRetries=1) transitions to terminal FAILED.
+	// Final retry attempt (attempt 1 with MaxRetries=1) transitions to terminal FAILED.
 	epExhaust := &episode.Episode{
 		ID:         "ep_exhaust",
 		Title:      "Exhausted",
@@ -215,6 +214,7 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 	if err := st.Create(ctx, epExhaust); err != nil {
 		t.Fatal(err)
 	}
+	wFail.TaskAttempt = 1
 	if err := wFail.Process(ctx, epExhaust.ID); err == nil {
 		t.Fatal("expected final attempt error")
 	}
@@ -228,7 +228,7 @@ func TestProcessFailedIsTerminalAndCloudRunRetriesStayProcessing(t *testing.T) {
 }
 
 func TestProcessReclaimProcessingOnTaskRetry(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -264,17 +264,18 @@ func TestProcessReclaimProcessingOnTaskRetry(t *testing.T) {
 		DefaultVoice: "en_US-lessac-medium",
 	}
 
-	// Without retry environment variable, it skips to avoid collision
+	// With TaskAttempt=0, worker skips to avoid collision even if env is set externally.
+	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "1")
 	if err := w.Process(ctx, ep.ID); err != nil {
 		t.Fatal(err)
 	}
 	got, _ := st.Get(ctx, ep.ID)
 	if got.Status != episode.StatusProcessing {
-		t.Fatalf("expected status to remain PROCESSING, got %s", got.Status)
+		t.Fatalf("expected status to remain PROCESSING with TaskAttempt=0, got %s", got.Status)
 	}
 
-	// With CLOUD_RUN_TASK_ATTEMPT=1, it reclaims and finishes!
-	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "1")
+	// With TaskAttempt=1 injected by caller, worker reclaims and finishes.
+	w.TaskAttempt = 1
 	if err := w.Process(ctx, ep.ID); err != nil {
 		t.Fatalf("expected reclaim to succeed, got: %v", err)
 	}
@@ -309,7 +310,7 @@ func (e cancelOnSynthesizeEngine) Synthesize(ctx context.Context, _ string, _ st
 }
 
 func TestProcessMarksFailedOnCanceledContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
@@ -328,7 +329,7 @@ func TestProcessMarksFailedOnCanceledContext(t *testing.T) {
 		Status:     episode.StatusPending,
 		CreatedAt:  time.Now().UTC(),
 	}
-	if err := st.Create(context.Background(), ep); err != nil {
+	if err := st.Create(t.Context(), ep); err != nil {
 		t.Fatal(err)
 	}
 	w := &Worker{
@@ -339,7 +340,7 @@ func TestProcessMarksFailedOnCanceledContext(t *testing.T) {
 	if err := w.Process(ctx, ep.ID); err == nil {
 		t.Fatal("expected error from canceled context")
 	}
-	got, err := st.Get(context.Background(), ep.ID)
+	got, err := st.Get(t.Context(), ep.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -362,7 +363,7 @@ func (e zeroDurationEngine) Synthesize(_ context.Context, _ string, _ string) (*
 }
 
 func TestProcessFallbackMP3Duration(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -420,7 +421,7 @@ func (e chaptersEngine) Synthesize(_ context.Context, _, _ string) (*tts.Result,
 }
 
 func TestProcessPersistsResolvedChaptersAndSkipsCancelled(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "t.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -504,7 +505,7 @@ func (h hookEngine) Synthesize(ctx context.Context, _ string, _ string) (*tts.Re
 }
 
 func TestWorkerFailAndPublishPreserveCancelAndPatchedMetadata(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "race.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -617,7 +618,7 @@ func (f *flakyMutateStore) MutateEpisode(ctx context.Context, id string, fn func
 }
 
 func TestProcessRetriesMarkReady(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "retry.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -632,7 +633,7 @@ func TestProcessRetriesMarkReady(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 1. Two transient MutateEpisode errors recover on attempt 3 even after parent ctx cancels.
+	// Two transient MutateEpisode errors recover on attempt 3 even after parent ctx cancels.
 	ep1 := &episode.Episode{ID: "ep_pub_retry_ok", Title: "Retry OK", ScriptText: "Hello.", Status: episode.StatusPending, CreatedAt: time.Now().UTC()}
 	if err := st.Create(ctx, ep1); err != nil {
 		t.Fatal(err)
@@ -664,7 +665,7 @@ func TestProcessRetriesMarkReady(t *testing.T) {
 		t.Fatalf("expected READY after transient retry, got %+v", got1)
 	}
 
-	// 2. Persistent mark-READY failures (all 3 attempts) call fail() so row becomes FAILED (not stuck PROCESSING).
+	// Persistent mark-READY failures (all 3 attempts) call fail() so row becomes FAILED (not stuck PROCESSING).
 	ep2 := &episode.Episode{ID: "ep_pub_retry_fail", Title: "Retry Fail", ScriptText: "Hello.", Status: episode.StatusPending, CreatedAt: time.Now().UTC()}
 	if err := st.Create(ctx, ep2); err != nil {
 		t.Fatal(err)
@@ -686,7 +687,7 @@ func TestProcessRetriesMarkReady(t *testing.T) {
 }
 
 func TestWorkerDuplicateExecution(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "dup.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -701,16 +702,16 @@ func TestWorkerDuplicateExecution(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Guard 1: CLOUD_RUN_TASK_ATTEMPT=0 must NOT reclaim an already PROCESSING episode.
+	// Guard: TaskAttempt=0 must NOT reclaim an already PROCESSING episode.
 	ep1 := &episode.Episode{ID: "ep_dup_attempt0", Title: "Dup 1", ScriptText: "Hello.", Status: episode.StatusProcessing, CreatedAt: time.Now().UTC()}
 	if err := st.Create(ctx, ep1); err != nil {
 		t.Fatal(err)
 	}
-	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "0")
 	ran := false
 	w1 := &Worker{
-		Store:   st,
-		Storage: blob,
+		Store:       st,
+		Storage:     blob,
+		TaskAttempt: 0,
 		Engine: hookEngine{fn: func(context.Context) (*tts.Result, error) {
 			ran = true
 			return nil, errors.New("should not run on attempt 0")
@@ -720,9 +721,8 @@ func TestWorkerDuplicateExecution(t *testing.T) {
 		t.Fatalf("attempt 0 skip returned err: %v", err)
 	}
 	if ran {
-		t.Fatal("CLOUD_RUN_TASK_ATTEMPT=0 reclaimed PROCESSING episode")
+		t.Fatal("TaskAttempt=0 reclaimed PROCESSING episode")
 	}
-	t.Setenv("CLOUD_RUN_TASK_ATTEMPT", "")
 
 	// Guard 2: Publish skips if another worker already published READY mid-flight.
 	origPub := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)

@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -19,7 +18,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Helper()
 
 	t.Run("EpisodeCRUDAndUpdatePreservesCreatedAt", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		if err := s.Ping(ctx); err != nil {
@@ -93,21 +92,10 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if err := s.Update(ctx, &episode.Episode{ID: "ep_nonexistent", Title: "Ghost"}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("Update missing: got %v, want ErrNotFound", err)
 		}
-
-		// Delete existence semantics.
-		if err := s.Delete(ctx, ep.ID); err != nil {
-			t.Fatalf("Delete: %v", err)
-		}
-		if _, err := s.Get(ctx, ep.ID); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Get after Delete: got %v, want ErrNotFound", err)
-		}
-		if err := s.Delete(ctx, ep.ID); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("second Delete: got %v, want ErrNotFound", err)
-		}
 	})
 
 	t.Run("CompareAndSwapStatus", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		ep := &episode.Episode{
@@ -146,7 +134,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("MutateEpisodeAtomicAndRollback", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		created := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
@@ -183,8 +171,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if !errors.Is(err, ErrConflict) {
 			t.Fatalf("expected ErrConflict, got %v", err)
 		}
-		if curSnap == nil || curSnap.Status != episode.StatusFailed {
-			t.Fatalf("expected snapshot on aborted MutateEpisode, got %+v", curSnap)
+		if curSnap == nil || curSnap.Status != episode.StatusFailed || curSnap.Title != "Original" {
+			t.Fatalf("expected pre-mutation snapshot on aborted MutateEpisode, got %+v", curSnap)
 		}
 		reloaded, err := s.Get(ctx, ep.ID)
 		if err != nil || reloaded.Title != "Original" || reloaded.Status != episode.StatusFailed {
@@ -196,7 +184,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("ListFiltersCompositeQueriesAndPreLimitIsolation", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		base := time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC)
@@ -216,7 +204,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			}
 		}
 
-		// 1. OnlyDefault pushed down before LIMIT (with sub-second newest-first order).
+		// OnlyDefault pushed down before LIMIT (with sub-second newest-first order).
 		defOnly, err := s.List(ctx, episode.ListFilter{OnlyDefault: true, Limit: 2})
 		if err != nil {
 			t.Fatalf("List OnlyDefault: %v", err)
@@ -225,7 +213,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("OnlyDefault pre-LIMIT isolation failed: got %+v", idsOf(defOnly))
 		}
 
-		// 2. Composite index shape 1: status + created_at DESC (including StatusQueued -> StatusPending alias).
+		// Composite index shape: status + created_at DESC (including StatusQueued -> StatusPending alias).
 		queued, err := s.List(ctx, episode.ListFilter{Status: episode.StatusQueued, Limit: 10})
 		if err != nil {
 			t.Fatalf("List StatusQueued: %v", err)
@@ -234,7 +222,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("StatusQueued filter mismatch: got %v", idsOf(queued))
 		}
 
-		// 3. Composite index shape 2: podcast_id + created_at DESC.
+		// Composite index shape: podcast_id + created_at DESC.
 		aliceAll, err := s.List(ctx, episode.ListFilter{PodcastID: "alice", Limit: 10})
 		if err != nil {
 			t.Fatalf("List PodcastID=alice: %v", err)
@@ -243,7 +231,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("aliceAll mismatch: got %v", idsOf(aliceAll))
 		}
 
-		// 4. Composite index shape 3: podcast_id + status + created_at DESC (+ Offset).
+		// Composite index shape: podcast_id + status + created_at DESC (+ Offset).
 		aliceReady, err := s.List(ctx, episode.ListFilter{PodcastID: "alice", Status: episode.StatusReady, Limit: 10})
 		if err != nil {
 			t.Fatalf("List PodcastID=alice Status=READY: %v", err)
@@ -259,7 +247,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("Offset pagination mismatch: got %v", idsOf(alicePage2))
 		}
 
-		// 5. Multi-status (Statuses) and Cancelled error-prefix filtering before LIMIT.
+		// Multi-status (Statuses) and Cancelled error-prefix filtering before LIMIT.
 		extra := []*episode.Episode{
 			{ID: "ep_alice_proc", PodcastID: "alice", Title: "Alice Proc", ScriptText: "x", Status: episode.StatusProcessing, CreatedAt: base.Add(2 * time.Second)},
 			{ID: "ep_alice_canc", PodcastID: "alice", Title: "Alice Canc", ScriptText: "x", Status: episode.StatusFailed, ErrorMessage: episode.CancelledErrorPrefix + " user", CreatedAt: base.Add(2500 * time.Millisecond)},
@@ -311,7 +299,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("MutatePodcastAtomicAndRollback", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		base := time.Date(2026, 8, 2, 7, 0, 0, 0, time.UTC)
@@ -354,7 +342,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	})
 
 	t.Run("PodcastCRUDAndSubmitKeyLookup", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		s := newStore(t)
 
 		base := time.Date(2026, 8, 2, 8, 0, 0, 0, time.UTC)
@@ -448,7 +436,7 @@ func TestFirestoreEmulatorStoreContract(t *testing.T) {
 	runStoreContractSuite(t, func(t *testing.T) Store {
 		t.Helper()
 		project := fmt.Sprintf("podcaster-contract-%d", time.Now().UnixNano())
-		s, err := OpenFirestore(context.Background(), project)
+		s, err := OpenFirestore(t.Context(), project)
 		if err != nil {
 			t.Fatalf("OpenFirestore(%s): %v", project, err)
 		}
@@ -456,10 +444,10 @@ func TestFirestoreEmulatorStoreContract(t *testing.T) {
 		return s
 	})
 
-	// AC-11: Pin Firestore equality behaviour on a raw legacy document missing podcast_id.
-	// Production sites-470716 was audited at 0/53 missing docs; Update backfills explicit "".
+	// Pin Firestore equality behaviour on a raw legacy document missing podcast_id;
+	// Update backfills explicit "" so OnlyDefault includes it.
 	t.Run("LegacyMissingPodcastIDDocument", func(t *testing.T) {
-		ctx := context.Background()
+		ctx := t.Context()
 		project := fmt.Sprintf("podcaster-legacy-%d", time.Now().UnixNano())
 		s, err := OpenFirestore(ctx, project)
 		if err != nil {

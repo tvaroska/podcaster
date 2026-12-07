@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,12 +17,68 @@ import (
 	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
-	"github.com/tvaroska/podcaster/internal/store"
 )
 
-const Version = "0.4.0"
+const Version = "0.6.0"
 
 var errMissingPrincipal = errors.New("unauthorized: missing authenticated principal")
+
+func logInternal(a *app.App, op string, err error) {
+	if a != nil && a.Log != nil {
+		a.Log.Error(op, "err", err)
+		return
+	}
+	slog.Default().Error(op, "err", err)
+}
+
+func toolErrorResult(msg string) *mcpsdk.CallToolResult {
+	return &mcpsdk.CallToolResult{
+		IsError: true,
+		Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: msg}},
+	}
+}
+
+func mapToolError(a *app.App, op string, err error, notFoundMsg, conflictMsg, fallbackMsg string) (*mcpsdk.CallToolResult, error) {
+	kind, msg := app.ClassifyError(err, fallbackMsg)
+	switch kind {
+	case app.ErrKindValidation:
+		return toolErrorResult(msg), nil
+	case app.ErrKindNotFound:
+		if notFoundMsg != "" {
+			msg = notFoundMsg
+		}
+		return toolErrorResult(msg), nil
+	case app.ErrKindAlreadyExists, app.ErrKindConflict:
+		if conflictMsg != "" {
+			msg = conflictMsg
+		}
+		return toolErrorResult(msg), nil
+	default:
+		logInternal(a, op, err)
+		return nil, errors.New(msg)
+	}
+}
+
+func mapMethodError(a *app.App, op string, err error, notFoundMsg, conflictMsg, fallbackMsg string) error {
+	kind, msg := app.ClassifyError(err, fallbackMsg)
+	switch kind {
+	case app.ErrKindValidation:
+		return errors.New(msg)
+	case app.ErrKindNotFound:
+		if notFoundMsg != "" {
+			msg = notFoundMsg
+		}
+		return errors.New(msg)
+	case app.ErrKindAlreadyExists, app.ErrKindConflict:
+		if conflictMsg != "" {
+			msg = conflictMsg
+		}
+		return errors.New(msg)
+	default:
+		logInternal(a, op, err)
+		return errors.New(msg)
+	}
+}
 
 func principalFromContext(ctx context.Context) (auth.Principal, error) {
 	p, ok := auth.PrincipalFrom(ctx)
@@ -51,8 +109,6 @@ type PublishOutput struct {
 	Task      *TaskHandle `json:"task,omitempty" jsonschema:"SEP-2663 async synthesis task handle"`
 }
 
-type publishOutput = PublishOutput
-
 type statusInput struct {
 	EpisodeID string `json:"episode_id" jsonschema:"Episode identifier returned by publish_agent_update"`
 }
@@ -74,8 +130,6 @@ type GetStatusOutput struct {
 	CreatedAt       string            `json:"created_at"`
 	PublishedAt     string            `json:"published_at,omitempty"`
 }
-
-type statusOutput = GetStatusOutput
 
 type listEpisodesInput struct {
 	Status      string `json:"status,omitempty" jsonschema:"Optional status filter: QUEUED, PROCESSING, READY, or FAILED"`
@@ -116,8 +170,6 @@ type CreatePodcastOutput struct {
 	CreatedAt    string `json:"created_at"`
 	Message      string `json:"message,omitempty"`
 }
-
-type createPodcastOutput = CreatePodcastOutput
 
 type listPodcastsInput struct{}
 
@@ -206,7 +258,7 @@ func toPodcastOutput(baseURL string, p *podcast.Podcast) CreatePodcastOutput {
 
 // NewServer builds a stateless-ready MCP 2026-07-28 server exposing podcast tools,
 // SEP-2663 async synthesis tasks, and podcast:// show/episode/chapter URI resources.
-func NewServer(a *app.App) *mcpsdk.Server {
+func NewServer(a *app.App) (*mcpsdk.Server, error) {
 	s := mcpsdk.NewServer(&mcpsdk.Implementation{
 		Name:    "podcaster",
 		Version: Version,
@@ -277,14 +329,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			if errors.As(err, &de) && ep != nil {
 				msg = "Episode queued; synthesis dispatch deferred for automatic retry."
 			} else {
-				var ve *episode.ValidationError
-				if errors.As(err, &ve) {
-					return &mcpsdk.CallToolResult{
-						IsError: true,
-						Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-					}, PublishOutput{}, nil
-				}
-				return nil, PublishOutput{}, err
+				res, retErr := mapToolError(a, "mcp publish_agent_update", err, "", "", "failed to enqueue episode")
+				return res, PublishOutput{}, retErr
 			}
 		}
 		handle := toTaskHandle(ep)
@@ -327,20 +373,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			ImageURL: in.ImageURL, Password: in.Password, Token: in.Token,
 		})
 		if err != nil {
-			var ve *episode.ValidationError
-			if errors.As(err, &ve) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-				}, CreatePodcastOutput{}, nil
-			}
-			if errors.Is(err, store.ErrAlreadyExists) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast already exists"}},
-				}, CreatePodcastOutput{}, nil
-			}
-			return nil, CreatePodcastOutput{}, err
+			res, retErr := mapToolError(a, "mcp create_podcast", err, "", "podcast already exists", "failed to create podcast")
+			return res, CreatePodcastOutput{}, retErr
 		}
 		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
 		out.Message = "Show created. Subscribe with the username and password, then publish episodes with this podcast_id."
@@ -370,13 +404,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		ep, err := a.Store.Get(ctx, id)
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "episode not found"}},
-				}, GetStatusOutput{}, nil
-			}
-			return nil, GetStatusOutput{}, err
+			res, retErr := mapToolError(a, "mcp get_episode_status", err, "episode not found", "", "failed to load episode")
+			return res, GetStatusOutput{}, retErr
 		}
 		if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 			return &mcpsdk.CallToolResult{
@@ -439,7 +468,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		list, err := a.Store.List(ctx, filter)
 		if err != nil {
-			return nil, ListEpisodesOutput{}, err
+			res, retErr := mapToolError(a, "mcp list_episodes", err, "", "", "failed to list episodes")
+			return res, ListEpisodesOutput{}, retErr
 		}
 		items := make([]GetStatusOutput, 0, len(list))
 		for _, ep := range list {
@@ -471,7 +501,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		list, err := a.Store.ListPodcasts(ctx)
 		if err != nil {
-			return nil, ListPodcastsOutput{}, err
+			res, retErr := mapToolError(a, "mcp list_podcasts", err, "", "", "failed to list podcasts")
+			return res, ListPodcastsOutput{}, retErr
 		}
 		items := make([]CreatePodcastOutput, 0, len(list))
 		for _, p := range list {
@@ -513,13 +544,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		p, err := a.Store.GetPodcast(ctx, id)
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast not found"}},
-				}, CreatePodcastOutput{}, nil
-			}
-			return nil, CreatePodcastOutput{}, err
+			res, retErr := mapToolError(a, "mcp get_podcast", err, "podcast not found", "", "failed to load podcast")
+			return res, CreatePodcastOutput{}, retErr
 		}
 		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
 		body, _ := json.Marshal(out)
@@ -565,20 +591,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		p, err := a.RotatePodcastCredentials(ctx, id, opts)
 		if err != nil {
-			var ve *episode.ValidationError
-			if errors.As(err, &ve) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-				}, CreatePodcastOutput{}, nil
-			}
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast not found"}},
-				}, CreatePodcastOutput{}, nil
-			}
-			return nil, CreatePodcastOutput{}, err
+			res, retErr := mapToolError(a, "mcp rotate_podcast_credentials", err, "podcast not found", "", "failed to rotate podcast credentials")
+			return res, CreatePodcastOutput{}, retErr
 		}
 		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
 		out.Message = "Podcast credentials rotated."
@@ -622,20 +636,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			ImageURL:    in.ImageURL,
 		})
 		if err != nil {
-			var ve *episode.ValidationError
-			if errors.As(err, &ve) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-				}, CreatePodcastOutput{}, nil
-			}
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "podcast not found"}},
-				}, CreatePodcastOutput{}, nil
-			}
-			return nil, CreatePodcastOutput{}, err
+			res, retErr := mapToolError(a, "mcp update_podcast", err, "podcast not found", "", "failed to update podcast")
+			return res, CreatePodcastOutput{}, retErr
 		}
 		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
 		out.Message = "Podcast metadata updated."
@@ -668,25 +670,14 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}
 		ep, err := a.Store.Get(ctx, id)
 		if err != nil {
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "episode not found"}},
-				}, GetStatusOutput{}, nil
-			}
-			return nil, GetStatusOutput{}, err
+			res, retErr := mapToolError(a, "mcp update_episode load", err, "episode not found", "", "failed to load episode")
+			return res, GetStatusOutput{}, retErr
 		}
 		if pr.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
-			return &mcpsdk.CallToolResult{
-				IsError: true,
-				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: default submit key cannot update user podcast episode"}},
-			}, GetStatusOutput{}, nil
+			return toolErrorResult("forbidden: default submit key cannot update user podcast episode"), GetStatusOutput{}, nil
 		}
 		if pr.Role == auth.RolePodcastSubmitter && ep.PodcastID != pr.PodcastID {
-			return &mcpsdk.CallToolResult{
-				IsError: true,
-				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: submit key is scoped to podcast " + pr.PodcastID}},
-			}, GetStatusOutput{}, nil
+			return toolErrorResult("forbidden: submit key is scoped to podcast " + pr.PodcastID), GetStatusOutput{}, nil
 		}
 		updated, err := a.UpdateEpisode(ctx, id, episode.UpdateInput{
 			Title:       in.Title,
@@ -696,20 +687,8 @@ func NewServer(a *app.App) *mcpsdk.Server {
 			Chapters:    in.Chapters,
 		})
 		if err != nil {
-			var ve *episode.ValidationError
-			if errors.As(err, &ve) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: ve.Error()}},
-				}, GetStatusOutput{}, nil
-			}
-			if errors.Is(err, store.ErrNotFound) {
-				return &mcpsdk.CallToolResult{
-					IsError: true,
-					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "episode not found"}},
-				}, GetStatusOutput{}, nil
-			}
-			return nil, GetStatusOutput{}, err
+			res, retErr := mapToolError(a, "mcp update_episode", err, "episode not found", "", "failed to update episode")
+			return res, GetStatusOutput{}, retErr
 		}
 		out := toStatusOutput(updated)
 		body, _ := json.Marshal(out)
@@ -718,10 +697,12 @@ func NewServer(a *app.App) *mcpsdk.Server {
 		}, out, nil
 	})
 
-	registerTaskMethods(s, a)
+	if err := registerTaskMethods(s, a); err != nil {
+		return nil, fmt.Errorf("register MCP task methods: %w", err)
+	}
 	registerResources(s, a)
 
-	return s
+	return s, nil
 }
 
 // HTTPHandler serves stateless MCP 2026-07-28 over Streamable HTTP at a single endpoint
@@ -730,7 +711,8 @@ func HTTPHandler(s *mcpsdk.Server) http.Handler {
 	return mcpsdk.NewStreamableHTTPHandler(func(*http.Request) *mcpsdk.Server {
 		return s
 	}, &mcpsdk.StreamableHTTPOptions{
-		Stateless:    true,
-		JSONResponse: true,
+		Stateless:           true,
+		JSONResponse:        true,
+		MaxRequestBodyBytes: app.MaxRequestBodyBytes,
 	})
 }

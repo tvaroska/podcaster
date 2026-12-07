@@ -6,7 +6,7 @@ This is the product specification the implementation follows.
 
 The Private Podcast Platform converts text posted by an agent into private, password-protected audio podcast feeds.
 
-One **publisher** (the agent, authenticated with `AGENT_API_KEY`) owns the deployment. Each **listener** is a show: slug, unique credentials, feed at `/p/{id}/podcast.xml`, isolated episodes. The default `/podcast.xml` is a separate show configured with `FEED_*`.
+One **operator** owns the deployment via a 3-tier publisher key hierarchy (`ADMIN_API_KEY` super key, default-feed `AGENT_API_KEY`, and per-show `submit_key`s). Each **listener** is a show: slug, unique listener credentials, feed at `/p/{id}/podcast.xml`, isolated episodes. The default `/podcast.xml` is a separate show configured with `FEED_*`.
 
 Key goals:
 
@@ -21,13 +21,13 @@ Key goals:
 
 - REST: `POST /v1/episodes` and `POST /v1/podcasts/{id}/episodes` accepting JSON with title, text, optional show notes (`description`), voice, category, artwork (`image_url`), chapter markers (`chapters`), and `podcast_id`; `PATCH /v1/episodes/{id}` to update metadata and chapters.
 - REST: `POST /v1/podcasts` to create a private show; `GET` to list / retrieve (including listener credentials and `submit_key`); `PATCH /v1/podcasts/{id}` to update show metadata; `POST /v1/podcasts/{id}/rotate` to rotate credentials.
-- MCP: tools `create_podcast`, `update_podcast`, `list_podcasts`, `get_podcast`, `rotate_podcast_credentials`, `publish_agent_update`, `update_episode`, `get_episode_status`, `list_episodes`.
+- MCP (`2026-07-28`, stateless Streamable HTTP): `server/discover`, tools `create_podcast`, `update_podcast`, `list_podcasts`, `get_podcast`, `rotate_podcast_credentials`, `publish_agent_update`, `update_episode`, `get_episode_status`, `list_episodes`, `SEP-2663` async tasks (`tasks/get`, `tasks/update`, `tasks/cancel`, `tasks/list`), and `podcast://` resources.
 - Validation: minimum length, UTF-8, maximum size, slug rules, reserved path names.
 
 ### 2.2 Processing and audio synthesis
 
 - Trigger an isolated batch process on successful ingest.
-- Clean SSML/Markdown and convert scripts to `.mp3` with Kokoro-82M ONNX via `sherpa-onnx` and `ffmpeg` `-16 LUFS` 24 kHz mastering (or Piper / mock in local/dev).
+- Clean SSML/Markdown and convert scripts to `.mp3` with Kokoro-82M ONNX via `sherpa-onnx` and `ffmpeg` `-19 LUFS` 24 kHz mastering (or Piper / mock in local/dev).
 - Store generated audio at `audio/<episode_id>.mp3`.
 
 ### 2.3 Podcast distribution (client interface)
@@ -58,7 +58,7 @@ Only `READY` episodes of that show are rendered into its RSS.
 
 - Public directory listing or Apple Podcasts Connect publishing.
 - End-user signup / self-service accounts. The agent creates shows; listeners receive a subscribe URL.
-- Multi-publisher tenancy (one `AGENT_API_KEY` per deployment).
+- Self-service multi-tenant control planes (one operator owns the deployment and issues per-show `submit_key`s).
 - GPU inference; CPU ONNX is the supported path.
 - Live / streaming audio. Episodes are finite files.
-- Durable ingest queue / DLQ (ingest is a synchronous `jobs.run`).
+- External durable queue / DLQ (ingest calls `jobs.run` and falls back to periodic `Reconcile` on transient dispatch errors).

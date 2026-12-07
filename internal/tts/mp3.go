@@ -3,12 +3,6 @@ package tts
 // MP3DurationSeconds estimates duration from MPEG frames.
 // Prefers Xing/Info frame count when present, otherwise CBR from bitrate.
 func MP3DurationSeconds(b []byte) float64 {
-	return mp3DurationSeconds(b)
-}
-
-// mp3DurationSeconds estimates duration from MPEG frames.
-// Prefers Xing/Info frame count when present, otherwise CBR from bitrate.
-func mp3DurationSeconds(b []byte) float64 {
 	b = skipID3(b)
 	off := findMPEGSync(b)
 	if off < 0 || off+4 > len(b) {

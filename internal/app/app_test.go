@@ -62,10 +62,10 @@ func TestAppReconciliation(t *testing.T) {
 		WorkerTimeout:    time.Second,
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 
-	// 1. First open app with dispatcher disabled to seed stranded episodes in DB
+	// Open app with dispatcher disabled to seed stranded episodes in DB.
 	appSeed, err := OpenWithOptions(ctx, cfg, log, Options{DisableDispatcher: true})
 	if err != nil {
 		t.Fatal(err)
@@ -96,7 +96,7 @@ func TestAppReconciliation(t *testing.T) {
 	}
 	_ = appSeed.Close()
 
-	// 2. Open app normally (with local dispatcher enabled) and run Reconcile
+	// Open app normally (with local dispatcher enabled) and run Reconcile.
 	appLive, err := Open(ctx, cfg, log)
 	if err != nil {
 		t.Fatal(err)
@@ -123,7 +123,7 @@ func TestAppReconciliation(t *testing.T) {
 }
 
 func TestAppReconcileCloudRunStalenessCutoff(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "cloudrun.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -212,7 +212,7 @@ func TestAppReconcileCloudRunStalenessCutoff(t *testing.T) {
 }
 
 func TestCreateEpisodeEnqueueFailureAndValidation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "create.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -232,7 +232,7 @@ func TestCreateEpisodeEnqueueFailureAndValidation(t *testing.T) {
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
-	// 1. Validation error on unknown podcast_id
+	// Validation error on unknown podcast_id.
 	_, err = a.CreateEpisode(ctx, episode.CreateInput{
 		Title:     "Test",
 		Content:   "Valid content string.",
@@ -243,7 +243,7 @@ func TestCreateEpisodeEnqueueFailureAndValidation(t *testing.T) {
 		t.Fatalf("expected podcast_id ValidationError, got %v", err)
 	}
 
-	// 2. Enqueue failure keeps episode in PENDING with ErrorMessage so Reconcile can recover it later
+	// Enqueue failure keeps episode in PENDING with ErrorMessage so Reconcile can recover it later.
 	_, err = a.CreateEpisode(ctx, episode.CreateInput{
 		Title:   "Enqueue Failure Test",
 		Content: "Valid content string for synthesis.",
@@ -268,7 +268,7 @@ func TestCreateEpisodeEnqueueFailureAndValidation(t *testing.T) {
 }
 
 func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "auth.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -300,13 +300,13 @@ func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
 	origTok := p.Token
 	origSubmitKey := p.SubmitKey
 
-	// 1. When AdminAPIKey is unset, AgentAPIKey acts as RoleAdmin
+	// When AdminAPIKey is unset, AgentAPIKey acts as RoleAdmin.
 	pr, ok, err := a.AuthenticateBearer(ctx, "default-agent-key")
 	if err != nil || !ok || pr.Role != auth.RoleAdmin {
 		t.Fatalf("expected RoleAdmin when AdminAPIKey is unset, got %+v ok=%v err=%v", pr, ok, err)
 	}
 
-	// 2. When AdminAPIKey is set, AdminAPIKey -> RoleAdmin, AgentAPIKey -> RoleDefaultSubmitter
+	// When AdminAPIKey is set, AdminAPIKey -> RoleAdmin and AgentAPIKey -> RoleDefaultSubmitter.
 	a.Cfg.AdminAPIKey = "super-admin-key"
 	pr, ok, err = a.AuthenticateBearer(ctx, "super-admin-key")
 	if err != nil || !ok || pr.Role != auth.RoleAdmin {
@@ -317,13 +317,13 @@ func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
 		t.Fatalf("expected RoleDefaultSubmitter for AgentAPIKey, got %+v ok=%v err=%v", pr, ok, err)
 	}
 
-	// 3. Per-user submit key -> RolePodcastSubmitter for "alice"
+	// Per-user submit key -> RolePodcastSubmitter for "alice".
 	pr, ok, err = a.AuthenticateBearer(ctx, origSubmitKey)
 	if err != nil || !ok || pr.Role != auth.RolePodcastSubmitter || pr.PodcastID != "alice" {
 		t.Fatalf("expected RolePodcastSubmitter(alice), got %+v ok=%v err=%v", pr, ok, err)
 	}
 
-	// 4. Invalid or empty token -> false
+	// Invalid or empty token -> false.
 	if _, ok, err := a.AuthenticateBearer(ctx, "bad-token"); err != nil || ok {
 		t.Fatalf("expected false for bad token, got ok=%v err=%v", ok, err)
 	}
@@ -331,7 +331,7 @@ func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
 		t.Fatalf("expected false for empty token, got ok=%v err=%v", ok, err)
 	}
 
-	// 5. Default RotatePodcastCredentials rotates listener Password & Token, keeps SubmitKey
+	// Default RotatePodcastCredentials rotates listener Password & Token, keeping SubmitKey.
 	rotated1, err := a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{})
 	if err != nil {
 		t.Fatalf("RotatePodcastCredentials default: %v", err)
@@ -343,7 +343,7 @@ func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
 		t.Fatalf("expected SubmitKey unchanged, got %q != %q", rotated1.SubmitKey, origSubmitKey)
 	}
 
-	// 6. Custom Password & Token + RotateSubmitKey
+	// Custom Password & Token + RotateSubmitKey.
 	rotated2, err := a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{
 		RotateSubmitKey: true,
 		Password:        "custom-pass",
@@ -378,7 +378,7 @@ func TestPodcastSubmitKeyRotationAndAuthenticateBearer(t *testing.T) {
 }
 
 func TestUpdatePodcastAndEpisode(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "update.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -494,7 +494,7 @@ func makeTestPNG(t *testing.T, c color.RGBA) ([]byte, string) {
 }
 
 func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "inline.db"))
 	if err != nil {
@@ -525,7 +525,7 @@ func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
 	png1, uri1 := makeTestPNG(t, color.RGBA{R: 255, A: 255})
 	png2, uri2 := makeTestPNG(t, color.RGBA{G: 255, A: 255})
 
-	// 1. CreatePodcast with inline data URI stores bytes at covers/podcasts/alice and rewrites ImageURL
+	// CreatePodcast with inline data URI stores bytes at covers/podcasts/alice and rewrites ImageURL.
 	p, err := a.CreatePodcast(ctx, podcast.CreateInput{
 		ID:       "alice",
 		Title:    "Alice Show",
@@ -547,7 +547,7 @@ func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
 		t.Fatalf("stored podcast cover bytes mismatch")
 	}
 
-	// 2. UpdatePodcast with new inline data URI overwrites stored bytes
+	// UpdatePodcast with new inline data URI overwrites stored bytes.
 	p2, err := a.UpdatePodcast(ctx, "alice", podcast.UpdateInput{ImageURL: &uri2})
 	if err != nil {
 		t.Fatalf("UpdatePodcast inline image: %v", err)
@@ -565,7 +565,7 @@ func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
 		t.Fatalf("updated podcast cover bytes mismatch")
 	}
 
-	// 3. CreateEpisode and UpdateEpisode with inline data URI
+	// CreateEpisode and UpdateEpisode with inline data URI.
 	ep, err := a.CreateEpisode(ctx, episode.CreateInput{
 		Title:     "Ep 1",
 		Content:   "Good morning Alice, here is your update.",
@@ -605,6 +605,43 @@ func TestInlineCoverPersistenceAndRewrite(t *testing.T) {
 	if !bytes.Equal(gotEpBytes2, png2) {
 		t.Fatalf("updated episode cover bytes mismatch")
 	}
+
+	// Re-PATCHing with the same hosted cover URL preserves stored bytes.
+	samePodURL := p2.ImageURL
+	if _, err := a.UpdatePodcast(ctx, "alice", podcast.UpdateInput{ImageURL: &samePodURL}); err != nil {
+		t.Fatalf("UpdatePodcast same hosted URL: %v", err)
+	}
+	if rc, err := blob.Open(ctx, cover.PodcastCoverKey("alice")); err != nil {
+		t.Fatalf("expected podcast cover preserved on same hosted URL: %v", err)
+	} else {
+		_ = rc.Close()
+	}
+
+	// Clearing podcast image_url deletes the stored inline cover blob.
+	empty := ""
+	clearedPod, err := a.UpdatePodcast(ctx, "alice", podcast.UpdateInput{ImageURL: &empty})
+	if err != nil {
+		t.Fatalf("UpdatePodcast clear image_url: %v", err)
+	}
+	if clearedPod.ImageURL != "" {
+		t.Fatalf("expected cleared podcast image_url, got %q", clearedPod.ImageURL)
+	}
+	if _, err := blob.Open(ctx, cover.PodcastCoverKey("alice")); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected podcast cover deleted after clearing image_url, got err=%v", err)
+	}
+
+	// Replacing episode image_url with an external URL deletes the stored inline cover blob.
+	extURL := "https://example.com/external-ep.png"
+	replacedEp, err := a.UpdateEpisode(ctx, ep.ID, episode.UpdateInput{ImageURL: &extURL})
+	if err != nil {
+		t.Fatalf("UpdateEpisode external image_url: %v", err)
+	}
+	if replacedEp.ImageURL != extURL {
+		t.Fatalf("expected external image_url %q, got %q", extURL, replacedEp.ImageURL)
+	}
+	if _, err := blob.Open(ctx, cover.EpisodeCoverKey(ep.ID)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected episode cover deleted after switching to external URL, got err=%v", err)
+	}
 }
 
 func TestOpenEnginePhoneticsOverlayAndCancelEpisode(t *testing.T) {
@@ -637,7 +674,7 @@ func TestOpenEnginePhoneticsOverlayAndCancelEpisode(t *testing.T) {
 		t.Fatal("expected openEngine to fail fast on invalid TTS_PHONETICS_FILE")
 	}
 
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(dir, "cancel.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -677,10 +714,19 @@ func TestOpenEnginePhoneticsOverlayAndCancelEpisode(t *testing.T) {
 	if _, err := a.CancelEpisode(ctx, "ep_missing", ""); !errors.Is(err, store.ErrNotFound) {
 		t.Fatalf("expected ErrNotFound cancelling missing episode, got %v", err)
 	}
+	longReason := strings.Repeat("x", episode.DefaultMaxCancelReasonLength+1)
+	if _, err := a.CancelEpisode(ctx, "ep_pend", longReason); err == nil {
+		t.Fatal("expected ValidationError for oversized cancel reason")
+	} else {
+		var ve *episode.ValidationError
+		if !errors.As(err, &ve) || ve.Field != "reason" {
+			t.Fatalf("expected reason ValidationError, got %v", err)
+		}
+	}
 }
 
 func TestCreateEpisodeEnqueueFailureReturnsEpisode(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "deferred.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -735,7 +781,7 @@ func TestCreateEpisodeEnqueueFailureReturnsEpisode(t *testing.T) {
 }
 
 func TestReconcileKeepsInFlightJob(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "inflight.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -806,7 +852,7 @@ func TestReconcileKeepsInFlightJob(t *testing.T) {
 }
 
 func TestRotatePasswordInvalidatesOldPasswordToken(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "rotate_alias.db"))
 	if err != nil {
 		t.Fatal(err)
@@ -820,7 +866,7 @@ func TestRotatePasswordInvalidatesOldPasswordToken(t *testing.T) {
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
 
-	// 1. New show with custom password and omitted token must generate an independent token.
+	// New show with custom password and omitted token must generate an independent token.
 	show, err := a.CreatePodcast(ctx, podcast.CreateInput{
 		ID:       "alice",
 		Title:    "Alice",
@@ -833,7 +879,7 @@ func TestRotatePasswordInvalidatesOldPasswordToken(t *testing.T) {
 		t.Fatalf("token must not alias password on create: pass=%q tok=%q", show.Password, show.Token)
 	}
 
-	// 2. Legacy show whose stored token == password: password-only rotate must also rotate token.
+	// Legacy show whose stored token == password: password-only rotate must also rotate token.
 	legacy := &podcast.Podcast{
 		ID:        "legacy",
 		Title:     "Legacy",
@@ -876,7 +922,7 @@ func (s *hookPutStorage) Put(ctx context.Context, key string, r io.Reader, size 
 }
 
 func TestPodcastPatchKeepsConcurrentRotation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	dir := t.TempDir()
 	st, err := store.OpenSQLite(filepath.Join(dir, "concurrent_patch.db"))
 	if err != nil {
@@ -936,5 +982,66 @@ func TestPodcastPatchKeepsConcurrentRotation(t *testing.T) {
 			got.Password, got.Token, got.SubmitKey,
 			rotated.Password, rotated.Token, rotated.SubmitKey,
 			orig.Password, orig.Token, orig.SubmitKey)
+	}
+}
+
+type spySubmitKeyStore struct {
+	store.Store
+	lookupCalls int
+}
+
+func (s *spySubmitKeyStore) GetPodcastBySubmitKey(ctx context.Context, submitKey string) (*podcast.Podcast, error) {
+	s.lookupCalls++
+	return s.Store.GetPodcastBySubmitKey(ctx, submitKey)
+}
+
+func TestAuthenticateBearerSkipsStoreOnMalformedTokens(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "spy_auth.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	spy := &spySubmitKeyStore{Store: st}
+	a := &App{
+		Cfg: &config.Config{
+			AdminAPIKey: "admin-key",
+			AgentAPIKey: "default-key",
+		},
+		Store: spy,
+		Jobs:  &spyDispatcher{},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	show, err := a.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tok := range []string{"", "bad-token", "NOT-32-HEX-CHARS", strings.Repeat("A", 32)} {
+		if _, ok, err := a.AuthenticateBearer(ctx, tok); err != nil || ok {
+			t.Fatalf("token %q: expected unauthenticated, got ok=%v err=%v", tok, ok, err)
+		}
+	}
+	if spy.lookupCalls != 0 {
+		t.Fatalf("malformed bearer tokens hit store %d times, want 0", spy.lookupCalls)
+	}
+
+	// Well-formed 32-hex unknown key queries once and fails.
+	if _, ok, err := a.AuthenticateBearer(ctx, strings.Repeat("0", 32)); err != nil || ok {
+		t.Fatalf("unknown 32-hex key: got ok=%v err=%v", ok, err)
+	}
+	if spy.lookupCalls != 1 {
+		t.Fatalf("expected 1 store lookup for well-formed unknown key, got %d", spy.lookupCalls)
+	}
+
+	// Real submit key authenticates as RolePodcastSubmitter.
+	pr, ok, err := a.AuthenticateBearer(ctx, show.SubmitKey)
+	if err != nil || !ok || pr.Role != auth.RolePodcastSubmitter || pr.PodcastID != "alice" {
+		t.Fatalf("real submit key failed: pr=%+v ok=%v err=%v", pr, ok, err)
+	}
+	if spy.lookupCalls != 2 {
+		t.Fatalf("expected 2 total store lookups, got %d", spy.lookupCalls)
 	}
 }

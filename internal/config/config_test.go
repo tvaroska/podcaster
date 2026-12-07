@@ -82,6 +82,62 @@ func TestValidateProduction(t *testing.T) {
 	if err := c.Validate(); err != nil {
 		t.Fatalf("unexpected kokoro validate error: %v", err)
 	}
+
+	// Control plane on cloudrun delegates synthesis to Cloud Run Jobs, so TTS_ENGINE=mock is valid.
+	c.TTSEngine = EngineMock
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected cloudrun server with mock tts to validate, got: %v", err)
+	}
+
+	// Cloud backends reject loopback PUBLIC_BASE_URL unless opted in.
+	for _, loopback := range []string{"http://localhost:8080", "http://127.0.0.1:8080", "http://127.0.0.2:8080", "http://[::1]:8080"} {
+		c.PublicBaseURL = loopback
+		if err := c.Validate(); err == nil {
+			t.Fatalf("expected error for loopback PUBLIC_BASE_URL %q on cloud backends", loopback)
+		}
+	}
+	c.PublicBaseURL = "https://podcast.example.com"
+
+	// Cloud backends reject JOB_BACKEND=local and mock TTS on non-cloudrun jobs unless opted in.
+	c.JobBackend = BackendLocal
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for JOB_BACKEND=local on Firestore+GCS")
+	}
+	c.JobBackend = BackendNoop
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for TTS_ENGINE=mock with JOB_BACKEND=noop on Firestore+GCS")
+	}
+
+	// Worker validation rejects TTS_ENGINE=mock on cloud backends but allows JOB_BACKEND=local + Kokoro without PUBLIC_BASE_URL override.
+	workerCfg := &Config{
+		ListenAddr:     ":8080",
+		PublicBaseURL:  "http://localhost:8080",
+		AgentAPIKey:    "secret",
+		FeedUsername:   "u",
+		FeedPassword:   "p",
+		StoreBackend:   BackendFirestore,
+		StorageBackend: BackendGCS,
+		JobBackend:     BackendLocal,
+		GCPProject:     "demo",
+		GCSBucket:      "bucket",
+		TTSEngine:      EngineMock,
+	}
+	if err := workerCfg.ValidateWorker(); err == nil {
+		t.Fatal("expected ValidateWorker error for mock TTS on cloud backends")
+	}
+	workerCfg.TTSEngine = EngineKokoro
+	workerCfg.KokoroModelDir = "/opt/kokoro/kokoro-multi-lang-v1_0"
+	if err := workerCfg.ValidateWorker(); err != nil {
+		t.Fatalf("expected ValidateWorker to accept cloud Kokoro worker, got: %v", err)
+	}
+
+	// Explicit opt-in allows cloud local/mock/localhost for emulation or testing.
+	c.JobBackend = BackendLocal
+	c.PublicBaseURL = "http://localhost:8080"
+	c.AllowCloudDevDefaults = true
+	if err := c.Validate(); err != nil {
+		t.Fatalf("expected AllowCloudDevDefaults to permit cloud dev config, got: %v", err)
+	}
 }
 
 func TestKokoroConcurrencyEnv(t *testing.T) {
@@ -116,6 +172,7 @@ func TestCloudRunJobNameEnv(t *testing.T) {
 	t.Setenv("AGENT_API_KEY", "k")
 	t.Setenv("FEED_USERNAME", "u")
 	t.Setenv("FEED_PASSWORD", "p")
+	t.Setenv("PUBLIC_BASE_URL", "https://podcast.example.com")
 	t.Setenv("STORE_BACKEND", "firestore")
 	t.Setenv("STORAGE_BACKEND", "gcs")
 	t.Setenv("JOB_BACKEND", "cloudrun")
@@ -180,6 +237,29 @@ func TestPartialLocalEnvPopulatesFeedCreds(t *testing.T) {
 	}
 }
 
+func TestPartialLocalEnvDoesNotInjectPublicFeedTokenWhenPasswordIsSet(t *testing.T) {
+	t.Setenv("AGENT_API_KEY", "custom-key")
+	t.Setenv("FEED_USERNAME", "custom-user")
+	t.Setenv("FEED_PASSWORD", "custom-secret")
+	t.Setenv("FEED_TOKEN", "")
+	t.Setenv("STORE_BACKEND", "sqlite")
+	t.Setenv("STORAGE_BACKEND", "local")
+	t.Setenv("JOB_BACKEND", "local")
+	t.Setenv("TTS_ENGINE", "mock")
+	t.Setenv("PODCASTER_DEV", "")
+
+	c, err := FromEnv()
+	if err != nil {
+		t.Fatalf("FromEnv: %v", err)
+	}
+	if c.FeedToken != "" {
+		t.Fatalf("expected empty FeedToken when password is explicitly set, got %q", c.FeedToken)
+	}
+	if c.DevDefaults {
+		t.Fatal("expected DevDefaults=false when credentials are explicitly set")
+	}
+}
+
 func TestPodcasterDevDoesNotPopulateCloudBackend(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -212,8 +292,8 @@ func TestPodcasterDevDoesNotPopulateCloudBackend(t *testing.T) {
 	}
 }
 
-func TestAdminAPIKeyAndEffectiveAdminKey(t *testing.T) {
-	t.Setenv("AGENT_API_KEY", "agent-key")
+func TestAdminAndAgentAPIKeyTrimming(t *testing.T) {
+	t.Setenv("AGENT_API_KEY", "  agent-key  ")
 	t.Setenv("ADMIN_API_KEY", "")
 	t.Setenv("FEED_USERNAME", "u")
 	t.Setenv("FEED_PASSWORD", "p")
@@ -229,8 +309,8 @@ func TestAdminAPIKeyAndEffectiveAdminKey(t *testing.T) {
 	if c.AdminAPIKey != "" {
 		t.Fatalf("expected empty AdminAPIKey, got %q", c.AdminAPIKey)
 	}
-	if got := c.EffectiveAdminKey(); got != "agent-key" {
-		t.Fatalf("expected EffectiveAdminKey fallback to agent-key, got %q", got)
+	if c.AgentAPIKey != "agent-key" {
+		t.Fatalf("expected trimmed AgentAPIKey, got %q", c.AgentAPIKey)
 	}
 
 	t.Setenv("ADMIN_API_KEY", "  super-admin-key  ")
@@ -241,8 +321,37 @@ func TestAdminAPIKeyAndEffectiveAdminKey(t *testing.T) {
 	if c2.AdminAPIKey != "super-admin-key" {
 		t.Fatalf("expected trimmed AdminAPIKey, got %q", c2.AdminAPIKey)
 	}
-	if got := c2.EffectiveAdminKey(); got != "super-admin-key" {
-		t.Fatalf("expected EffectiveAdminKey to return super-admin-key, got %q", got)
+}
+
+func TestFromEnvRejectsMalformedValues(t *testing.T) {
+	cases := []struct {
+		key string
+		val string
+	}{
+		{"WORKER_TIMEOUT", "not-a-duration"},
+		{"RECONCILE_INTERVAL", "bad"},
+		{"KOKORO_THREADS", "two"},
+		{"KOKORO_SPEED", "fast"},
+		{"KOKORO_SPEED", "NaN"},
+		{"PODCAST_EXPLICIT", "maybe"},
+		{"PODCASTER_DEV", "sometimes"},
+		{"WORKER_MAX_RETRIES", "nope"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.key+"="+tc.val, func(t *testing.T) {
+			t.Setenv("AGENT_API_KEY", "k")
+			t.Setenv("FEED_USERNAME", "u")
+			t.Setenv("FEED_PASSWORD", "p")
+			t.Setenv("STORE_BACKEND", "sqlite")
+			t.Setenv("STORAGE_BACKEND", "local")
+			t.Setenv("JOB_BACKEND", "local")
+			t.Setenv("TTS_ENGINE", "mock")
+			t.Setenv(tc.key, tc.val)
+
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("expected error for malformed %s=%q", tc.key, tc.val)
+			}
+		})
 	}
 }
 

@@ -56,13 +56,28 @@ func NewSecrets() (password, token string, err error) {
 	return hex.EncodeToString(buf[:16]), hex.EncodeToString(buf[16:]), nil
 }
 
-// NewSubmitKey returns a random per-podcast submit key.
+// NewSubmitKey returns a random per-podcast submit key (32 lowercase hex chars).
 func NewSubmitKey() (string, error) {
 	var buf [16]byte
 	if _, err := rand.Read(buf[:]); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(buf[:]), nil
+}
+
+// IsSubmitKeyFormat reports whether token has the 32-character lowercase hex
+// shape produced by NewSubmitKey, letting auth skip store queries on malformed tokens.
+func IsSubmitKeyFormat(token string) bool {
+	if len(token) != 32 {
+		return false
+	}
+	for i := 0; i < len(token); i++ {
+		c := token[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return false
+		}
+	}
+	return true
 }
 
 // FeedPath is the RSS path for this show.

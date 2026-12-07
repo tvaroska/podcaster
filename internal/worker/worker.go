@@ -7,7 +7,6 @@ import (
 	"io"
 	"log/slog"
 	"os"
-	"strconv"
 	"strings"
 	"time"
 
@@ -24,15 +23,15 @@ const (
 
 // Worker synthesizes an episode and publishes the enclosure.
 type Worker struct {
-	Store                  store.Store
-	Storage                storage.Storage
-	Engine                 tts.Engine
-	FFmpegBin              string
-	DefaultVoice           string
-	MaxRetries             int
-	PublishRetryDelay      time.Duration
-	AllowReclaimProcessing bool
-	Log                    *slog.Logger
+	Store             store.Store
+	Storage           storage.Storage
+	Engine            tts.Engine
+	FFmpegBin         string
+	DefaultVoice      string
+	MaxRetries        int
+	TaskAttempt       int
+	PublishRetryDelay time.Duration
+	Log               *slog.Logger
 }
 
 func (w *Worker) logger() *slog.Logger {
@@ -43,8 +42,8 @@ func (w *Worker) logger() *slog.Logger {
 }
 
 // claim checks status and transitions the episode to PROCESSING.
-// StatusFailed is terminal and is never re-claimed; Cloud Run task retries
-// reclaim StatusProcessing using CLOUD_RUN_TASK_ATTEMPT > 0.
+// StatusFailed is terminal and is never re-claimed; retry attempts
+// reclaim StatusProcessing when TaskAttempt > 0.
 func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episode.Episode, error) {
 	// First, attempt standard transition from PENDING -> PROCESSING.
 	ep, err := w.Store.CompareAndSwapStatus(ctx, id, episode.StatusPending, episode.StatusProcessing)
@@ -79,8 +78,7 @@ func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episo
 		return nil, nil
 
 	case episode.StatusProcessing:
-		attempt := os.Getenv("CLOUD_RUN_TASK_ATTEMPT")
-		if (attempt != "" && attempt != "0") || w.AllowReclaimProcessing {
+		if w.TaskAttempt > 0 {
 			now := time.Now().UTC()
 			var errNoLongerProcessing = errors.New("episode no longer processing")
 			reclaimed, merr := w.Store.MutateEpisode(ctx, id, func(cur *episode.Episode) error {
@@ -97,7 +95,7 @@ func (w *Worker) claim(ctx context.Context, id string, log *slog.Logger) (*episo
 			if merr != nil {
 				return nil, fmt.Errorf("reclaim processing episode: %w", merr)
 			}
-			log.Info("reclaiming PROCESSING episode on task retry", "attempt", attempt)
+			log.Info("reclaiming PROCESSING episode on task retry", "attempt", w.TaskAttempt)
 			return reclaimed, nil
 		}
 		log.Info("skip episode already in PROCESSING by another worker")
@@ -270,18 +268,10 @@ func mergeResolvedChapters(existing, resolved []episode.Chapter) []episode.Chapt
 }
 
 func (w *Worker) retryAttemptPending() (int, bool) {
-	if w.MaxRetries <= 0 {
+	if w.MaxRetries <= 0 || w.TaskAttempt < 0 {
 		return 0, false
 	}
-	raw := strings.TrimSpace(os.Getenv("CLOUD_RUN_TASK_ATTEMPT"))
-	if raw == "" {
-		return 0, false
-	}
-	attempt, err := strconv.Atoi(raw)
-	if err != nil || attempt < 0 {
-		return 0, false
-	}
-	return attempt, attempt < w.MaxRetries
+	return w.TaskAttempt, w.TaskAttempt < w.MaxRetries
 }
 
 func (w *Worker) fail(ctx context.Context, ep *episode.Episode, cause error) error {

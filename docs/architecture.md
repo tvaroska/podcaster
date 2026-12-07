@@ -54,7 +54,7 @@ On ingest the control plane:
 1. Validates UTF-8, title length, content length, optional `description`, `image_url`, `chapters`, and optional `podcast_id` (must exist).
 2. Inserts an `episodes` record with `status=PENDING` (API maps this to `QUEUED`).
 3. Dispatches synthesis (in-process channel locally, or Cloud Run Jobs `jobs.run` with `EPISODE_ID`).
-4. Returns `202 Accepted` with `episode_id` immediately.
+4. Returns `202 Accepted` with `episode_id` immediately (if immediate dispatch fails transiently, the episode remains `PENDING` and the `202` response sets `"deferred": true` so `Reconcile` retries automatically).
 
 RSS is rendered on each request from `READY` episodes of **that show**. Default feed lists only episodes with empty `podcast_id`. Channel `<itunes:image>` uses the show's custom `image_url` when set (falling back to `/cover.png` or `/p/{id}/cover.png`). Episode `<item>` elements include `<description>`, `<itunes:summary>`, `<content:encoded>`, optional per-episode `<itunes:image>`, and when `chapters` are present both inline Podlove Simple Chapters (`<psc:chapters>`) and a Podcasting 2.0 `<podcast:chapters>` link. Enclosure and chapter URLs include that show's token so clients that do not replay Basic auth on media still play.
 
@@ -111,9 +111,9 @@ Enclosure URLs in RSS still point at the control plane (`?token=`), not at GCS. 
 
 ## Worker lifecycle
 
-- CAS `PENDING` → `PROCESSING` is the primary lock. `READY` episodes are skipped as a no-op.
-- Job `maxRetries: 1`. On retry, the worker can re-claim `FAILED` episodes via CAS (`FAILED` → `PROCESSING`) or reclaim an interrupted `PROCESSING` episode when `CLOUD_RUN_TASK_ATTEMPT` is non-zero; otherwise concurrent workers skip `PROCESSING` episodes.
-- `Reconcile` on **service start** resets any stranded `PROCESSING` episodes back to `PENDING` via CAS and re-enqueues all `PENDING` episodes. With Cloud Run `--min-instances=0` a stranded episode waits for the next cold start.
+- CAS `PENDING` → `PROCESSING` is the primary lock. `READY` and terminal `FAILED` episodes (including cancelled ones) are never re-claimed.
+- Job `maxRetries: 1`. While `CLOUD_RUN_TASK_ATTEMPT < WORKER_MAX_RETRIES`, transient synthesis errors leave status `PROCESSING` so the next Cloud Run retry attempt (`TaskAttempt > 0`) reclaims `PROCESSING`; once retries are exhausted, the worker marks the episode terminal `FAILED`.
+- `Reconcile` runs on service start and periodically every `RECONCILE_INTERVAL` (default `5m`): under `JOB_BACKEND=cloudrun`, it resets stranded `PROCESSING` episodes whose `claimed_at` exceeds `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` back to `PENDING` via CAS and re-enqueues eligible `PENDING` rows. With Cloud Run `--min-instances=0`, recovery waits until an instance is running.
 
 ## Processing sequence
 

@@ -20,7 +20,7 @@ func TestLocalDispatcher(t *testing.T) {
 		close(done)
 		return nil
 	}, 1, time.Second, nil)
-	if err := d.Enqueue(context.Background(), "ep_1"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_1"); err != nil {
 		t.Fatal(err)
 	}
 	<-done
@@ -43,17 +43,17 @@ func TestLocalDispatcherContextCancel(t *testing.T) {
 	})
 
 	// Fill the worker and the 1-slot channel
-	if err := d.Enqueue(context.Background(), "ep_in_worker"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_in_worker"); err != nil {
 		t.Fatal(err)
 	}
 	// Give worker time to pull from queue
 	time.Sleep(10 * time.Millisecond)
-	if err := d.Enqueue(context.Background(), "ep_in_channel"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_in_channel"); err != nil {
 		t.Fatal(err)
 	}
 
 	// Next Enqueue with timed-out context should return ctx.Err() without blocking indefinitely
-	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Millisecond)
 	defer cancel()
 
 	err := d.Enqueue(ctx, "ep_overflow")
@@ -68,10 +68,7 @@ func TestLocalDispatcherClosed(t *testing.T) {
 	}, 1, time.Second, nil)
 	d.Close()
 
-	if err := d.Enqueue(context.Background(), "ep_after_close"); err != ErrDispatcherClosed {
-		t.Fatalf("expected ErrDispatcherClosed, got %v", err)
-	}
-	if err := d.TryEnqueue("ep_after_close"); err != ErrDispatcherClosed {
+	if err := d.Enqueue(t.Context(), "ep_after_close"); err != ErrDispatcherClosed {
 		t.Fatalf("expected ErrDispatcherClosed, got %v", err)
 	}
 }
@@ -82,15 +79,13 @@ func TestLocalDispatcherEmptyID(t *testing.T) {
 	}, 1, time.Second, nil)
 	defer d.Close()
 
-	if err := d.Enqueue(context.Background(), "   "); !errors.Is(err, ErrEpisodeIDRequired) {
-		t.Fatalf("expected ErrEpisodeIDRequired, got %v", err)
-	}
-	if err := d.TryEnqueue(""); !errors.Is(err, ErrEpisodeIDRequired) {
+	if err := d.Enqueue(t.Context(), "   "); !errors.Is(err, ErrEpisodeIDRequired) {
 		t.Fatalf("expected ErrEpisodeIDRequired, got %v", err)
 	}
 }
 
 func TestLocalDispatcherConcurrentClose(t *testing.T) {
+	ctx := t.Context()
 	for iter := 0; iter < 20; iter++ {
 		d := NewLocalWithQueueSize(func(ctx context.Context, id string) error {
 			time.Sleep(time.Millisecond)
@@ -103,8 +98,7 @@ func TestLocalDispatcherConcurrentClose(t *testing.T) {
 			go func() {
 				defer wg.Done()
 				for j := 0; j < 20; j++ {
-					_ = d.Enqueue(context.Background(), "ep_race")
-					_ = d.TryEnqueue("ep_race")
+					_ = d.Enqueue(ctx, "ep_race")
 				}
 			}()
 		}
@@ -136,11 +130,11 @@ func TestLocalDispatcherCloseCancelsInFlight(t *testing.T) {
 	}, 1, 4, 30*time.Second, nil)
 	d.SetShutdownGrace(40 * time.Millisecond)
 
-	if err := d.Enqueue(context.Background(), "ep_running"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_running"); err != nil {
 		t.Fatal(err)
 	}
 	<-started
-	if err := d.Enqueue(context.Background(), "ep_queued_left_pending"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_queued_left_pending"); err != nil {
 		t.Fatal(err)
 	}
 

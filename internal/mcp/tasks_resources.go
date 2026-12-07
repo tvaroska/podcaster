@@ -203,8 +203,8 @@ func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
 	return nil
 }
 
-func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
-	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/get",
+func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
+	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/get",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskGetParams) (*TaskResult, error) {
 			if _, err := principalFromContext(ctx); err != nil {
 				return nil, err
@@ -212,20 +212,20 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
 			}
-			ep, err := a.Store.Get(ctx, strings.TrimSpace(params.TaskID))
+			id := strings.TrimSpace(params.TaskID)
+			ep, err := a.Store.Get(ctx, id)
 			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return nil, fmt.Errorf("task not found: %s", params.TaskID)
-				}
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/get", err, "task not found: "+id, "", "failed to load task")
 			}
 			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
 				return nil, err
 			}
 			return &TaskResult{TaskState: toTaskState(ep)}, nil
-		})
+		}); err != nil {
+		return fmt.Errorf("register tasks/get: %w", err)
+	}
 
-	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/update",
+	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/update",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskUpdateParams) (*TaskResult, error) {
 			if _, err := principalFromContext(ctx); err != nil {
 				return nil, err
@@ -236,10 +236,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 			id := strings.TrimSpace(params.TaskID)
 			ep, err := a.Store.Get(ctx, id)
 			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return nil, fmt.Errorf("task not found: %s", id)
-				}
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/update load", err, "task not found: "+id, "", "failed to load task")
 			}
 			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
 				return nil, err
@@ -252,12 +249,14 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 				Chapters:    params.Chapters,
 			})
 			if err != nil {
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/update", err, "task not found: "+id, "", "failed to update task")
 			}
 			return &TaskResult{TaskState: toTaskState(updated)}, nil
-		})
+		}); err != nil {
+		return fmt.Errorf("register tasks/update: %w", err)
+	}
 
-	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/cancel",
+	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/cancel",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskCancelParams) (*TaskResult, error) {
 			if _, err := principalFromContext(ctx); err != nil {
 				return nil, err
@@ -268,25 +267,21 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 			id := strings.TrimSpace(params.TaskID)
 			ep, err := a.Store.Get(ctx, id)
 			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					return nil, fmt.Errorf("task not found: %s", id)
-				}
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/cancel load", err, "task not found: "+id, "", "failed to load task")
 			}
 			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
 				return nil, err
 			}
 			cancelled, err := a.CancelEpisode(ctx, id, params.Reason)
 			if err != nil {
-				if errors.Is(err, store.ErrConflict) {
-					return nil, fmt.Errorf("task %s cannot be cancelled in its current state", id)
-				}
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/cancel", err, "task not found: "+id, fmt.Sprintf("task %s cannot be cancelled in its current state", id), "failed to cancel task")
 			}
 			return &TaskResult{TaskState: toTaskState(cancelled)}, nil
-		})
+		}); err != nil {
+		return fmt.Errorf("register tasks/cancel: %w", err)
+	}
 
-	_ = mcpsdk.AddReceivingCustomMethod(s, "tasks/list",
+	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/list",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskListParams) (*TaskListResult, error) {
 			if params == nil {
 				params = &TaskListParams{}
@@ -354,7 +349,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 			}
 			eps, err := a.Store.List(ctx, filter)
 			if err != nil {
-				return nil, err
+				return nil, mapMethodError(a, "mcp tasks/list", err, "", "", "failed to list tasks")
 			}
 			if limit < 100 {
 				if len(eps) > limit {
@@ -367,7 +362,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 				peekFilter.Offset = offset + 100
 				peek, perr := a.Store.List(ctx, peekFilter)
 				if perr != nil {
-					return nil, perr
+					return nil, mapMethodError(a, "mcp tasks/list peek", perr, "", "", "failed to list tasks")
 				}
 				hasMore = len(peek) > 0
 			}
@@ -380,7 +375,10 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) {
 				res.NextCursor = encodeTaskCursor(offset + len(eps))
 			}
 			return res, nil
-		})
+		}); err != nil {
+		return fmt.Errorf("register tasks/list: %w", err)
+	}
+	return nil
 }
 
 func registerResources(s *mcpsdk.Server, a *app.App) {
@@ -416,7 +414,7 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 		case auth.RoleAdmin:
 			list, err := a.Store.ListPodcasts(ctx)
 			if err != nil {
-				return nil, err
+				return nil, mapMethodError(a, "mcp resource shows", err, "", "", "failed to list shows")
 			}
 			for _, sh := range list {
 				shows = append(shows, showSummary{
@@ -433,7 +431,7 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 				if errors.Is(err, store.ErrNotFound) {
 					return nil, mcpsdk.ResourceNotFoundError(req.Params.URI)
 				}
-				return nil, err
+				return nil, mapMethodError(a, "mcp resource show", err, "", "", "failed to load show")
 			}
 			shows = append(shows, showSummary{
 				ID:          sh.ID,
@@ -471,7 +469,7 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 			if errors.Is(err, store.ErrNotFound) {
 				return nil, mcpsdk.ResourceNotFoundError(uri)
 			}
-			return nil, err
+			return nil, mapMethodError(a, "mcp resource episode", err, "", "", "failed to load episode")
 		}
 		if showSlugForEpisode(ep.PodcastID) != showID {
 			return nil, mcpsdk.ResourceNotFoundError(uri)

@@ -5,9 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"time"
 
 	gcs "cloud.google.com/go/storage"
+	"google.golang.org/api/googleapi"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type GCS struct {
@@ -30,16 +34,43 @@ func (s *GCS) obj(key string) *gcs.ObjectHandle {
 	return s.client.Bucket(s.bucket).Object(key)
 }
 
+func isPreconditionFailed(err error) bool {
+	var gerr *googleapi.Error
+	if errors.As(err, &gerr) && gerr.Code == http.StatusPreconditionFailed {
+		return true
+	}
+	return status.Code(err) == codes.FailedPrecondition
+}
+
 func (s *GCS) Put(ctx context.Context, key string, r io.Reader, _ int64, contentType string) error {
-	w := s.obj(key).NewWriter(ctx)
+	putCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	h := s.obj(key)
+	immutable := isImmutableAudioKey(key)
+	if immutable {
+		h = h.If(gcs.Conditions{DoesNotExist: true})
+	}
+	w := h.NewWriter(putCtx)
 	if contentType != "" {
 		w.ContentType = contentType
 	}
 	if _, err := io.Copy(w, r); err != nil {
+		// Cancel before Close so GCS aborts the upload rather than committing truncated bytes.
+		cancel()
 		_ = w.Close()
+		if immutable && isPreconditionFailed(err) {
+			return nil
+		}
 		return err
 	}
-	return w.Close()
+	if err := w.Close(); err != nil {
+		if immutable && isPreconditionFailed(err) {
+			return nil
+		}
+		return err
+	}
+	return nil
 }
 
 func (s *GCS) Open(ctx context.Context, key string) (Object, error) {
@@ -69,22 +100,6 @@ func (s *GCS) Delete(ctx context.Context, key string) error {
 		return ErrNotFound
 	}
 	return err
-}
-
-func (s *GCS) Stat(ctx context.Context, key string) (ObjectMeta, error) {
-	attrs, err := s.obj(key).Attrs(ctx)
-	if err != nil {
-		if errors.Is(err, gcs.ErrObjectNotExist) {
-			return ObjectMeta{}, ErrNotFound
-		}
-		return ObjectMeta{}, err
-	}
-	return ObjectMeta{
-		Key:          key,
-		Size:         attrs.Size,
-		ContentType:  attrs.ContentType,
-		LastModified: attrs.Updated,
-	}, nil
 }
 
 func (s *GCS) Close() error {

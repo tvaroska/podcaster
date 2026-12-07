@@ -26,7 +26,8 @@ go.work.sum
 
 # env file
 .env
-.env.local
+.env.*
+!.env.example
 
 # Local runtime data and build artifacts
 /data/

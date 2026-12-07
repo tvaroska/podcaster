@@ -79,7 +79,7 @@ func TestCloudRunJobNameRejectsInvalid(t *testing.T) {
 
 func TestNewCloudRunValidatesIdentityBeforeDial(t *testing.T) {
 	// Must fail before constructing a GAPIC client (no credentials needed).
-	_, err := NewCloudRun(context.Background(), "", "us-central1", "podcaster-worker")
+	_, err := NewCloudRun(t.Context(), "", "us-central1", "podcaster-worker")
 	if !errors.Is(err, ErrInvalidJobIdentity) {
 		t.Fatalf("got %v, want ErrInvalidJobIdentity", err)
 	}
@@ -89,7 +89,7 @@ func TestCloudRunEnqueueSetsEpisodeOverride(t *testing.T) {
 	fake := &fakeCloudRunClient{}
 	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
 
-	if err := d.Enqueue(context.Background(), "ep_01ja2b3c4d5e6f"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_01ja2b3c4d5e6f"); err != nil {
 		t.Fatal(err)
 	}
 	req := fake.last()
@@ -124,7 +124,7 @@ func TestCloudRunEnqueueSetsEpisodeOverride(t *testing.T) {
 func TestCloudRunEnqueueTrimsEpisodeID(t *testing.T) {
 	fake := &fakeCloudRunClient{}
 	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
-	if err := d.Enqueue(context.Background(), "  ep_trim  "); err != nil {
+	if err := d.Enqueue(t.Context(), "  ep_trim  "); err != nil {
 		t.Fatal(err)
 	}
 	if got := fake.last().GetOverrides().GetContainerOverrides()[0].GetEnv()[0].GetValue(); got != "ep_trim" {
@@ -136,7 +136,7 @@ func TestCloudRunEnqueueRejectsEmptyID(t *testing.T) {
 	fake := &fakeCloudRunClient{}
 	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
 	for _, id := range []string{"", "   "} {
-		err := d.Enqueue(context.Background(), id)
+		err := d.Enqueue(t.Context(), id)
 		if !errors.Is(err, ErrEpisodeIDRequired) {
 			t.Fatalf("id %q: got %v, want ErrEpisodeIDRequired", id, err)
 		}
@@ -151,7 +151,7 @@ func TestCloudRunEnqueueWrapsAPIError(t *testing.T) {
 	fake := &fakeCloudRunClient{err: want}
 	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
 
-	err := d.Enqueue(context.Background(), "ep_1")
+	err := d.Enqueue(t.Context(), "ep_1")
 	if err == nil {
 		t.Fatal("expected error")
 	}
@@ -164,7 +164,7 @@ func TestCloudRunEnqueueWrapsAPIError(t *testing.T) {
 }
 
 func TestCloudRunEnqueuePropagatesContext(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 
 	fake := &fakeCloudRunClient{
@@ -205,7 +205,7 @@ func TestCloudRunEnqueueIsFireAndForget(t *testing.T) {
 		},
 	}
 	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
-	if err := d.Enqueue(context.Background(), "ep_1"); err != nil {
+	if err := d.Enqueue(t.Context(), "ep_1"); err != nil {
 		t.Fatal(err)
 	}
 	select {

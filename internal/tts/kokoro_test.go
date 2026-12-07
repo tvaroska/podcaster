@@ -1,7 +1,6 @@
 package tts
 
 import (
-	"context"
 	"encoding/binary"
 	"io"
 	"math"
@@ -62,7 +61,7 @@ printf "ID3fakemp3data" > "$last"
 
 	t.Run("default voice af_heart and lexicon auto-detection", func(t *testing.T) {
 		_ = os.Remove(argsLog)
-		res, err := eng.Synthesize(context.Background(), "## Morning Update\n\n**Hello** [world](https://example.com)!", "")
+		res, err := eng.Synthesize(t.Context(), "## Morning Update\n\n**Hello** [world](https://example.com)!", "")
 		if err != nil {
 			t.Fatalf("Synthesize failed: %v", err)
 		}
@@ -112,19 +111,19 @@ printf "ID3fakemp3data" > "$last"
 			"en_US-lessac-medium": 3, // backwards-compatible fallback
 		}
 		for voice, wantSID := range cases {
-			got, err := eng.ResolveSpeakerID(voice)
+			weights, err := eng.ResolveVoiceWeights(voice)
 			if err != nil {
-				t.Fatalf("ResolveSpeakerID(%q) error: %v", voice, err)
+				t.Fatalf("ResolveVoiceWeights(%q) error: %v", voice, err)
 			}
-			if got != wantSID {
-				t.Fatalf("ResolveSpeakerID(%q) = %d, want %d", voice, got, wantSID)
+			if len(weights) == 0 || weights[0].SID != wantSID {
+				t.Fatalf("ResolveVoiceWeights(%q) = %+v, want primary SID %d", voice, weights, wantSID)
 			}
 		}
 	})
 
 	t.Run("rejects invalid or traversal voiceID", func(t *testing.T) {
 		for _, bad := range []string{"../evil", "dir/voice", "unknown_voice"} {
-			if _, err := eng.Synthesize(context.Background(), "Hello world.", bad); err == nil {
+			if _, err := eng.Synthesize(t.Context(), "Hello world.", bad); err == nil {
 				t.Fatalf("expected error for invalid voiceID %q", bad)
 			}
 		}
@@ -225,7 +224,7 @@ printf "[%s]" "$text" > "$out"
 		p5 := padParagraph("Chunk five.")
 		script := strings.Join([]string{p0, p1, p2, p3, p4, p5}, "\n\n")
 
-		res, err := eng.Synthesize(context.Background(), script, "af_heart")
+		res, err := eng.Synthesize(t.Context(), script, "af_heart")
 		if err != nil {
 			t.Fatalf("Synthesize failed: %v", err)
 		}
@@ -315,7 +314,7 @@ printf "[%s]" "$text" > "$out"
 		s2 := padParagraph("Second paragraph.")
 		s3 := padParagraph("Third paragraph.")
 		script := strings.Join([]string{s1, s2, s3}, "\n\n")
-		res, err := eng.Synthesize(context.Background(), script, "af_heart")
+		res, err := eng.Synthesize(t.Context(), script, "af_heart")
 		if err != nil {
 			t.Fatalf("Synthesize failed: %v", err)
 		}
@@ -400,7 +399,7 @@ esac
 			padParagraph("Slow chunk five."),
 		}, "\n\n")
 		start := time.Now()
-		_, err := eng.Synthesize(context.Background(), script, "af_heart")
+		_, err := eng.Synthesize(t.Context(), script, "af_heart")
 		elapsed := time.Since(start)
 		if err == nil {
 			t.Fatal("expected error from failing chunk")
@@ -562,7 +561,7 @@ printf "ID3chaptermp3" > "$last"
 	}
 
 	script := "[CHAPTER: Intro]\nOpening remarks.\n\n[CHAPTER: Silicon & NVLink]\nNVIDIA NVLink details.\n\n[CHAPTER: Closing]\nWrap up."
-	res, err := eng.Synthesize(context.Background(), script, "af_heart")
+	res, err := eng.Synthesize(t.Context(), script, "af_heart")
 	if err != nil {
 		t.Fatalf("Synthesize failed: %v", err)
 	}
@@ -628,7 +627,7 @@ printf "ID3fakemp3data" > "$last"
 		DefaultVoice: DefaultKokoroVoice,
 	}
 
-	res, err := eng.Synthesize(context.Background(), "--help me", "af_heart")
+	res, err := eng.Synthesize(t.Context(), "--help me", "af_heart")
 	if err != nil {
 		t.Fatalf("Synthesize failed: %v", err)
 	}
@@ -718,7 +717,7 @@ printf "[%s]" "$text" > "$out"
 		DefaultVoice: DefaultKokoroVoice,
 	}
 
-	res, err := eng.Synthesize(context.Background(), strings.Join([]string{p0, p1, p2}, "\n\n"), "af_heart")
+	res, err := eng.Synthesize(t.Context(), strings.Join([]string{p0, p1, p2}, "\n\n"), "af_heart")
 	if err != nil {
 		t.Fatalf("expected OOM sequential fallback to succeed, got: %v", err)
 	}

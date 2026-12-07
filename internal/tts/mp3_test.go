@@ -15,7 +15,7 @@ func TestMockReportsDuration(t *testing.T) {
 }
 
 func TestMP3DurationFixture(t *testing.T) {
-	d := mp3DurationSeconds(defaultMockMP3())
+	d := MP3DurationSeconds(embeddedBeep)
 	if d < 1.0 || d > 2.5 {
 		t.Fatalf("parsed duration %v", d)
 	}

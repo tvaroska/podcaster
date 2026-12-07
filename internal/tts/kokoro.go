@@ -86,18 +86,6 @@ type KokoroEngine struct {
 	Phonetics    []PhoneticEntry
 }
 
-// ResolveSpeakerID maps a Kokoro voice name (e.g. "af_heart", "am_adam", "bf_emma"),
-// blend specification (e.g. "af_heart:0.7,af_bella:0.3" or "0.7*af_heart+0.3*af_bella"),
-// or numeric speaker ID string (e.g. "3") to the primary sherpa-onnx --sid integer.
-// Legacy Piper default voice IDs ("en_US-lessac-medium") fall back to the default Kokoro voice.
-func (k *KokoroEngine) ResolveSpeakerID(voiceID string) (int, error) {
-	weights, err := k.ResolveVoiceWeights(voiceID)
-	if err != nil {
-		return 0, err
-	}
-	return weights[0].SID, nil
-}
-
 // ResolveVoiceWeights parses a single voice name or weighted blend expression into
 // normalized speaker weights. When voiceID resolves to "af_heart" (the default voice)
 // without an explicit single-voice weight (like "af_heart:1.0"), it returns the

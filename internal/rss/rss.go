@@ -84,8 +84,6 @@ type itImage struct {
 	Href string `xml:"href,attr"`
 }
 
-type itunesImage = itImage
-
 type itOwner struct {
 	Name  string `xml:"itunes:name"`
 	Email string `xml:"itunes:email"`
@@ -120,12 +118,10 @@ type item struct {
 	Explicit        string           `xml:"itunes:explicit"`
 	Author          string           `xml:"itunes:author,omitempty"`
 	Category        string           `xml:"category,omitempty"`
-	Image           *itunesImage     `xml:"itunes:image,omitempty"`
+	Image           *itImage         `xml:"itunes:image,omitempty"`
 	PSCChapters     *pscChapters     `xml:"psc:chapters,omitempty"`
 	PodcastChapters *podcastChapters `xml:"podcast:chapters,omitempty"`
 }
-
-type rssItem = item
 
 type guid struct {
 	IsPermaLink string `xml:"isPermaLink,attr"`
@@ -175,21 +171,11 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 	})
 
 	items := make([]item, 0, len(ready))
-	var (
-		latest  time.Time
-		prevPub time.Time
-		hasPrev bool
-	)
+	var latest time.Time
 	for _, ep := range ready {
+		// Derive pubDate from this episode alone so earlier episodes never shift
+		// when same-second siblings become READY on later feed fetches.
 		pub := requestTime(ep).Truncate(time.Second)
-		if !pub.IsZero() {
-			// Prevent RFC1123Z 1-second truncation ties on rapid same-second bursts.
-			if hasPrev && !pub.Before(prevPub) {
-				pub = prevPub.Add(-time.Second)
-			}
-			prevPub = pub
-			hasPrev = true
-		}
 		buildAt := requestTime(ep)
 		if ep.PublishedAt != nil {
 			if p := ep.PublishedAt.UTC(); p.After(buildAt) {
@@ -242,13 +228,13 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 			}
 			desc = b.String()
 		}
-		var itemImage *itunesImage
+		var itemImage *itImage
 		if ep.ImageURL != "" {
-			itemImage = &itunesImage{Href: ep.ImageURL}
+			itemImage = &itImage{Href: ep.ImageURL}
 		} else if opt.CoverURL != "" {
-			itemImage = &itunesImage{Href: opt.CoverURL}
+			itemImage = &itImage{Href: opt.CoverURL}
 		} else if ch.ImageURL != "" {
-			itemImage = &itunesImage{Href: ch.ImageURL}
+			itemImage = &itImage{Href: ch.ImageURL}
 		}
 		var (
 			psc     *pscChapters

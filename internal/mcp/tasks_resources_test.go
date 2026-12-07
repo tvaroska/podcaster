@@ -56,7 +56,10 @@ func postMCPJSON(t *testing.T, url string, headers map[string]string, payload ma
 
 func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 	application, _ := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	baseHandler := HTTPHandler(srv)
 	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := auth.WithPrincipal(r.Context(), auth.Principal{Role: auth.RoleAdmin})
@@ -70,7 +73,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		mcpsdk.MetaKeyClientCapabilities: map[string]any{},
 	}
 
-	// 1. Stateless server/discover without Mcp-Session-Id pinning.
+	// Stateless server/discover without Mcp-Session-Id pinning.
 	resp, body := postMCPJSON(t, ts.URL, hdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      1,
@@ -101,7 +104,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		t.Fatalf("expected %s in capabilities.extensions, got %v", TasksExtensionURI, caps)
 	}
 
-	// 2. Stateless tools/list directly (no prior initialize handshake).
+	// Stateless tools/list directly (no prior initialize handshake).
 	resp, toolsBody := postMCPJSON(t, ts.URL, hdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      2,
@@ -121,7 +124,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		t.Fatalf("expected 9 tools, got %d", len(toolsList))
 	}
 
-	// 3. Stateless resources/templates/list returns all 3 episode URI templates.
+	// Stateless resources/templates/list returns all 3 episode URI templates.
 	resp, tmplBody := postMCPJSON(t, ts.URL, hdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      3,
@@ -138,7 +141,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		t.Fatalf("expected 3 resource templates, got %d: %v", len(tmpls), tmplRes)
 	}
 
-	// 4. Stateless mode rejects GET with 405 Method Not Allowed (SEP-2567).
+	// Stateless mode rejects GET with 405 Method Not Allowed (SEP-2567).
 	getResp, err := http.Get(ts.URL)
 	if err != nil {
 		t.Fatal(err)
@@ -148,7 +151,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		t.Fatalf("expected 405 on GET in stateless mode, got %d", getResp.StatusCode)
 	}
 
-	// 5. Stateless publish_agent_update returns task handle and _meta related-task reference.
+	// Stateless publish_agent_update returns task handle and _meta related-task reference.
 	resp, callBody := postMCPJSON(t, ts.URL, hdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      4,
@@ -173,7 +176,7 @@ func TestMCP20260728StatelessHTTPDiscoveryAndCaching(t *testing.T) {
 		t.Fatalf("expected related-task taskId in _meta, got %v", callRes)
 	}
 
-	// 6. Stateless tasks/get over HTTP works with no session state.
+	// Stateless tasks/get over HTTP works with no session state.
 	resp, taskBody := postMCPJSON(t, ts.URL, hdrs, map[string]any{
 		"jsonrpc": "2.0",
 		"id":      5,
@@ -215,7 +218,7 @@ func connectTaskClient(t *testing.T, srv *mcpsdk.Server, serverCtx context.Conte
 	if _, err := srv.Connect(serverCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
-	session, err := client.Connect(context.Background(), t2, &mcpsdk.ClientSessionOptions{
+	session, err := client.Connect(t.Context(), t2, &mcpsdk.ClientSessionOptions{
 		ProtocolVersion: ProtocolVersion20260728,
 	})
 	if err != nil {
@@ -226,9 +229,12 @@ func connectTaskClient(t *testing.T, srv *mcpsdk.Server, serverCtx context.Conte
 }
 
 func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	application, _ := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice Show"}); err != nil {
 		t.Fatal(err)
@@ -282,7 +288,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 	aliceCtx := auth.WithPrincipal(ctx, auth.Principal{Role: auth.RolePodcastSubmitter, PodcastID: "alice"})
 	aliceSession := connectTaskClient(t, srv, aliceCtx)
 
-	// 1. tasks/get on Alice's pending task.
+	// tasks/get on Alice's pending task.
 	got, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, aliceSession, "tasks/get", &TaskGetParams{TaskID: pendingEp.ID})
 	if err != nil {
 		t.Fatalf("tasks/get alice: %v", err)
@@ -291,7 +297,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected task state: %+v", got)
 	}
 
-	// 2. tasks/update updates title + chapters on Alice's task.
+	// tasks/update updates title + chapters on Alice's task.
 	newTitle := "Updated Alice Episode"
 	chapters := []episode.Chapter{{StartSeconds: 0, Title: "Intro"}, {StartSeconds: 30, Title: "Main"}}
 	updated, err := mcpsdk.CallCustomMethod[*TaskUpdateParams, *TaskResult](ctx, aliceSession, "tasks/update", &TaskUpdateParams{
@@ -306,7 +312,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected updated task: %+v", updated)
 	}
 
-	// 3. tasks/cancel cancels Alice's pending task and is idempotent.
+	// tasks/cancel cancels Alice's pending task and is idempotent.
 	cancelled, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, aliceSession, "tasks/cancel", &TaskCancelParams{
 		TaskID: pendingEp.ID,
 		Reason: "superseded draft",
@@ -318,7 +324,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("expected cancelled task, got %+v", cancelled)
 	}
 
-	// 4. tasks/list without podcast_id is auto-scoped for both per-show and default submitters (SG-7).
+	// tasks/list without podcast_id is auto-scoped for both per-show and default submitters (SG-7).
 	aliceWorking, err := mcpsdk.CallCustomMethod[*TaskListParams, *TaskListResult](ctx, aliceSession, "tasks/list", &TaskListParams{Status: "cancelled"})
 	if err != nil {
 		t.Fatalf("tasks/list alice cancelled: %v", err)
@@ -342,7 +348,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("default submitter tasks/list leaked per-show tasks: %+v", defAll.Tasks)
 	}
 
-	// 5. Per-show isolation: Alice cannot get/cancel/list Bob's PENDING or READY task (SG-7).
+	// Per-show isolation: Alice cannot get/cancel/list Bob's PENDING or READY task (SG-7).
 	if _, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, aliceSession, "tasks/get", &TaskGetParams{TaskID: readyBob.ID}); err == nil {
 		t.Fatal("expected error when alice reads bob task")
 	}
@@ -359,7 +365,7 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatal("expected error when alice lists bob tasks")
 	}
 
-	// 6. Admin cannot cancel an already READY episode.
+	// Admin cannot cancel an already READY episode.
 	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
 	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, adminSession, "tasks/cancel", &TaskCancelParams{TaskID: readyBob.ID}); err == nil {
 		t.Fatal("expected error cancelling already-READY episode")
@@ -373,9 +379,12 @@ func (failingTTSEngine) Synthesize(context.Context, string, string) (*tts.Result
 }
 
 func TestFailedTaskStaysTerminal(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	application, _ := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
 
 	ep := &episode.Episode{
@@ -419,9 +428,12 @@ func TestFailedTaskStaysTerminal(t *testing.T) {
 }
 
 func TestTasksListStatusFilterBeforeLimit(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	application, _ := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	adminSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleAdmin}))
 
 	base := time.Date(2026, 10, 1, 12, 0, 0, 0, time.UTC)
@@ -477,9 +489,12 @@ func TestTasksListStatusFilterBeforeLimit(t *testing.T) {
 }
 
 func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	application, _ := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	if _, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice Show"}); err != nil {
 		t.Fatal(err)
@@ -517,7 +532,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 	aliceCtx := auth.WithPrincipal(ctx, auth.Principal{Role: auth.RolePodcastSubmitter, PodcastID: "alice"})
 	aliceSession := connectTaskClient(t, srv, aliceCtx)
 
-	// 1. podcast://shows returns only Alice's show for Alice's submit_key.
+	// podcast://shows returns only Alice's show for Alice's submit_key.
 	showsRes, err := aliceSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{URI: "podcast://shows"})
 	if err != nil {
 		t.Fatalf("read podcast://shows: %v", err)
@@ -529,7 +544,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected alice shows resource: %s", showsRes.Contents[0].Text)
 	}
 
-	// 2. Episode metadata resource.
+	// Episode metadata resource.
 	metaRes, err := aliceSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{
 		URI: "podcast://shows/alice/episodes/" + aliceEp.ID,
 	})
@@ -541,7 +556,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected episode metadata resource: %s", metaRes.Contents[0].Text)
 	}
 
-	// 3. Transcript resource.
+	// Transcript resource.
 	txRes, err := aliceSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{
 		URI: "podcast://shows/alice/episodes/" + aliceEp.ID + "/transcript",
 	})
@@ -552,7 +567,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		t.Fatalf("transcript mismatch: %q", txRes.Contents[0].Text)
 	}
 
-	// 4. Chapters JSON resource (Podcasting 2.0 v1.2.0).
+	// Chapters JSON resource (Podcasting 2.0 v1.2.0).
 	chRes, err := aliceSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{
 		URI: "podcast://shows/alice/episodes/" + aliceEp.ID + "/chapters.json",
 	})
@@ -574,7 +589,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		t.Fatalf("unexpected chapters.json: %+v", chapDoc)
 	}
 
-	// 5. Isolation: Alice cannot read default feed or spoof bob show URI.
+	// Isolation: Alice cannot read default feed or spoof bob show URI.
 	if _, err := aliceSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{
 		URI: "podcast://shows/default/episodes/" + defEp.ID,
 	}); err == nil {
@@ -586,7 +601,7 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		t.Fatal("expected error on mismatched show_id URI spoofing")
 	}
 
-	// 6. Default submitter can read default feed episode, not Alice's.
+	// Default submitter can read default feed episode, not Alice's.
 	defCtx := auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleDefaultSubmitter})
 	defSession := connectTaskClient(t, srv, defCtx)
 	if res, err := defSession.ReadResource(ctx, &mcpsdk.ReadResourceParams{

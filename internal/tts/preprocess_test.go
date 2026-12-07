@@ -8,8 +8,20 @@ import (
 	"unicode/utf8"
 )
 
+func preprocessTexts(text string) []string {
+	chunks := PreprocessWithOptions(text, PreprocessOptions{})
+	if len(chunks) == 0 {
+		return nil
+	}
+	out := make([]string, len(chunks))
+	for i, c := range chunks {
+		out[i] = c.Text
+	}
+	return out
+}
+
 func TestPreprocessStripsSSML(t *testing.T) {
-	chunks := Preprocess(`<speak>Hello <break time="300ms"/> world &amp; friends.</speak>`)
+	chunks := preprocessTexts(`<speak>Hello <break time="300ms"/> world &amp; friends.</speak>`)
 	if len(chunks) != 1 {
 		t.Fatalf("chunks: %v", chunks)
 	}
@@ -23,7 +35,7 @@ func TestPreprocessStripsSSML(t *testing.T) {
 
 func TestPreprocessPreservesPlainTextComparisons(t *testing.T) {
 	input := "System check: latency < 5ms and throughput > 100 req/s."
-	chunks := Preprocess(input)
+	chunks := preprocessTexts(input)
 	if len(chunks) != 1 {
 		t.Fatalf("expected 1 chunk, got %v", chunks)
 	}
@@ -34,7 +46,7 @@ func TestPreprocessPreservesPlainTextComparisons(t *testing.T) {
 
 func TestPreprocessChunksLongText(t *testing.T) {
 	sentence := strings.Repeat("This is a reasonably long sentence about the daily briefing. ", 80)
-	chunks := Preprocess(sentence)
+	chunks := preprocessTexts(sentence)
 	if len(chunks) < 2 {
 		t.Fatalf("expected multiple chunks, got %d (%d runes)", len(chunks), utf8.RuneCountInString(sentence))
 	}
@@ -63,7 +75,7 @@ func TestChunkSeparatorBoundary(t *testing.T) {
 
 func TestPreprocessCleansMarkdownAndSplitsParagraphs(t *testing.T) {
 	input := "# Morning Briefing\n\n- **First** update with `inline_code` and a [report link](https://example.com/a).\n- Second bullet point https://example.com/raw\n\n---\n\nSecond paragraph after rule."
-	chunks := Preprocess(input)
+	chunks := preprocessTexts(input)
 	if len(chunks) != 1 {
 		t.Fatalf("expected short paragraphs to coalesce into 1 chunk, got %d: %#v", len(chunks), chunks)
 	}
@@ -84,7 +96,7 @@ func TestPreprocessCleansMarkdownAndSplitsParagraphs(t *testing.T) {
 	// Verify paragraphs whose combined length exceeds maxChunkRunes stay in separate chunks.
 	p1 := "First long section. " + strings.Repeat("alpha ", 45) + "end."
 	p2 := "Second long section. " + strings.Repeat("bravo ", 45) + "end."
-	splitChunks := Preprocess(p1 + "\n\n" + p2)
+	splitChunks := preprocessTexts(p1 + "\n\n" + p2)
 	if len(splitChunks) != 2 {
 		t.Fatalf("expected 2 chunks for long paragraphs, got %d", len(splitChunks))
 	}
@@ -95,7 +107,7 @@ func TestPreprocessCleansMarkdownAndSplitsParagraphs(t *testing.T) {
 
 func TestPreprocessInitialismsPhoneticsAndStructuralHeaders(t *testing.T) {
 	input := "Part 1 NASA In March 2026, ESA and CNSA reviewed the ILRS architecture with SLS and Lavochkin for Chang'e-6 at Baikonur."
-	chunks := Preprocess(input)
+	chunks := preprocessTexts(input)
 	if len(chunks) != 1 {
 		t.Fatalf("expected 1 chunk, got %d: %#v", len(chunks), chunks)
 	}
@@ -132,7 +144,7 @@ func TestSplitSentencesPreservesAbbreviationsAndInitials(t *testing.T) {
 
 func TestPreprocessExpandsMidSentenceAbbreviationsAndEmDashes(t *testing.T) {
 	input := "Dr. C. C. Chow and U.S. teams — working vs. legacy systems, e.g., Fig. 3 — succeeded."
-	chunks := Preprocess(input)
+	chunks := preprocessTexts(input)
 	if len(chunks) != 1 {
 		t.Fatalf("expected 1 chunk, got %d: %#v", len(chunks), chunks)
 	}
@@ -221,7 +233,7 @@ func TestPreprocessMLTechPhoneticsTable(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			chunks := Preprocess(tc.input)
+			chunks := preprocessTexts(tc.input)
 			if len(chunks) == 0 {
 				t.Fatalf("expected non-empty chunks for %q", tc.input)
 			}
@@ -244,7 +256,7 @@ func TestPreprocessEnforcesPhonemeBudgetAfterExpansion(t *testing.T) {
 	// Input is ~280 runes before expansion, packed with acronyms/numbers whose
 	// expanded spelling and IPA phoneme count would exceed Kokoro's 510-phoneme cap.
 	dense := strings.Repeat("NVIDIA NVFP4 MXFP8 NVL72 vLLM GPUs LLMs WWWR ", 14) + "done."
-	chunks := Preprocess(dense)
+	chunks := preprocessTexts(dense)
 	if len(chunks) < 2 {
 		t.Fatalf("expected dense acronym input to split across >=2 chunks, got %d (%q)", len(chunks), strings.Join(chunks, "|"))
 	}
@@ -259,7 +271,7 @@ func TestPreprocessEnforcesPhonemeBudgetAfterExpansion(t *testing.T) {
 
 	// Digit- and symbol-dense financial/telemetry text must also split cleanly below 510 phonemes.
 	numeric := strings.Repeat("Revenue hit $1,234,567 (+77.7%) at 98.6° across 777 nodes. ", 4)
-	numChunks := Preprocess(numeric)
+	numChunks := preprocessTexts(numeric)
 	if len(numChunks) < 2 {
 		t.Fatalf("expected digit/symbol-dense text to split across >=2 chunks, got %d (%q)", len(numChunks), strings.Join(numChunks, "|"))
 	}
@@ -316,7 +328,7 @@ Welcome to the daily tech briefing.
 [CHAPTER: Deep Dive on vLLM]
 Today we examine vLLM throughput and NVLink scaling.
 `
-	chunks := PreprocessWithBreaks(script)
+	chunks := PreprocessWithOptions(script, PreprocessOptions{})
 	if len(chunks) != 2 {
 		t.Fatalf("expected 2 chapter-bounded chunks, got %d: %+v", len(chunks), chunks)
 	}

@@ -4,10 +4,20 @@ import (
 	"context"
 	"errors"
 	"io"
+	"path"
+	"strings"
 	"time"
 )
 
 var ErrNotFound = errors.New("object not found")
+
+// isImmutableAudioKey reports whether key targets an episode audio object,
+// which is write-once (never overwritten on retries).
+func isImmutableAudioKey(key string) bool {
+	clean := path.Clean("/" + strings.ReplaceAll(key, "\\", "/"))
+	clean = strings.TrimPrefix(clean, "/")
+	return strings.HasPrefix(clean, "audio/")
+}
 
 // ObjectMeta describes a stored audio (or image) object.
 type ObjectMeta struct {
@@ -25,12 +35,11 @@ type Object interface {
 	Stat() ObjectMeta
 }
 
-// Storage is the object store for synthesized audio enclosures.
+// Storage is the object store for synthesized audio enclosures and covers.
 type Storage interface {
 	Put(ctx context.Context, key string, r io.Reader, size int64, contentType string) error
 	Open(ctx context.Context, key string) (Object, error)
 	Delete(ctx context.Context, key string) error
-	Stat(ctx context.Context, key string) (ObjectMeta, error)
 }
 
 // SignedURLOptions configures parameters for direct signed object URLs.

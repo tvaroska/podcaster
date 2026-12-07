@@ -1,7 +1,6 @@
 package store
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -126,7 +125,7 @@ func TestFirestorePodcastDocConversion(t *testing.T) {
 	}
 
 	var fs Firestore
-	if _, err := fs.GetPodcastBySubmitKey(context.Background(), "   "); !errors.Is(err, ErrNotFound) {
+	if _, err := fs.GetPodcastBySubmitKey(t.Context(), "   "); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound on blank submit key, got %v", err)
 	}
 }

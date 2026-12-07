@@ -26,7 +26,7 @@ func connectSessionWithContext(t *testing.T, srv *mcpsdk.Server, serverCtx conte
 	if _, err := srv.Connect(serverCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
-	session, err := client.Connect(context.Background(), t2, nil)
+	session, err := client.Connect(t.Context(), t2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -62,23 +62,26 @@ func testSession(t *testing.T) (*app.App, *mcpsdk.ClientSession) {
 		MaxTitleLength:     episode.DefaultMaxTitleLength,
 		WorkerTimeout:      time.Minute,
 	}
-	application, err := app.Open(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	application, err := app.Open(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = application.Close() })
 
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if HTTPHandler(srv) == nil {
 		t.Fatal("expected non-nil HTTPHandler")
 	}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test-client", Version: "v0.0.1"}, nil)
 	t1, t2 := mcpsdk.NewInMemoryTransports()
-	adminCtx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleAdmin})
+	adminCtx := auth.WithPrincipal(t.Context(), auth.Principal{Role: auth.RoleAdmin})
 	if _, err := srv.Connect(adminCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
-	session, err := client.Connect(context.Background(), t2, nil)
+	session, err := client.Connect(t.Context(), t2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -87,10 +90,10 @@ func testSession(t *testing.T) (*app.App, *mcpsdk.ClientSession) {
 }
 
 func TestMCPToolsEndToEnd(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	_, session := testSession(t)
 
-	// 1. create_podcast
+	// create_podcast
 	createRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name: "create_podcast",
 		Arguments: map[string]any{
@@ -144,7 +147,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatal("expected IsError on invalid podcast slug")
 	}
 
-	// 2. list_podcasts
+	// list_podcasts
 	listShowsRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "list_podcasts",
 		Arguments: map[string]any{},
@@ -163,7 +166,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected list_podcasts: %+v", listedShows)
 	}
 
-	// 3. get_podcast (with whitespace & uppercase to test trimming/lowercasing)
+	// get_podcast (with whitespace & uppercase to test trimming/lowercasing)
 	getShowRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "get_podcast",
 		Arguments: map[string]any{"podcast_id": "  ALICE  "},
@@ -200,7 +203,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 4. publish_agent_update
+	// publish_agent_update
 	pubRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name: "publish_agent_update",
 		Arguments: map[string]any{
@@ -236,7 +239,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatal("expected IsError on short content")
 	}
 
-	// 5. get_episode_status (with surrounding whitespace)
+	// get_episode_status (with surrounding whitespace)
 	statusRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "get_episode_status",
 		Arguments: map[string]any{"episode_id": "  " + pubOut.EpisodeID + "  "},
@@ -269,7 +272,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 6. list_episodes
+	// list_episodes
 	listEpRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "list_episodes",
 		Arguments: map[string]any{"podcast_id": "alice", "limit": 10},
@@ -288,7 +291,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected list_episodes output: %+v", listedEps)
 	}
 
-	// 7. rotate_podcast_credentials
+	// rotate_podcast_credentials
 	rotRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "rotate_podcast_credentials",
 		Arguments: map[string]any{"podcast_id": "alice"},
@@ -353,7 +356,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 8. update_podcast
+	// update_podcast
 	updShowRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name: "update_podcast",
 		Arguments: map[string]any{
@@ -396,7 +399,7 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 		}
 	}
 
-	// 9. update_episode
+	// update_episode
 	updEpRes, err := session.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name: "update_episode",
 		Arguments: map[string]any{
@@ -451,9 +454,12 @@ func TestMCPToolsEndToEnd(t *testing.T) {
 }
 
 func TestMCPPrincipalScoping(t *testing.T) {
-	ctx := context.Background()
+	ctx := t.Context()
 	application, adminSession := testSession(t)
-	srv := NewServer(application)
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	// Admin creates alice and bob
 	for _, id := range []string{"alice", "bob"} {
@@ -480,7 +486,7 @@ func TestMCPPrincipalScoping(t *testing.T) {
 	var defPub PublishOutput
 	_ = json.Unmarshal([]byte(defPubRes.Content[0].(*mcpsdk.TextContent).Text), &defPub)
 
-	// 1. RolePodcastSubmitter scoped to "alice"
+	// RolePodcastSubmitter scoped to "alice"
 	aliceSession := connectSessionWithContext(t, srv, auth.WithPrincipal(ctx, auth.Principal{
 		Role:      auth.RolePodcastSubmitter,
 		PodcastID: "alice",
@@ -615,7 +621,7 @@ func TestMCPPrincipalScoping(t *testing.T) {
 		t.Fatalf("expected IsError when alice lists bob episodes, got %+v", res)
 	}
 
-	// 2. RoleDefaultSubmitter
+	// RoleDefaultSubmitter
 	defSession := connectSessionWithContext(t, srv, auth.WithPrincipal(ctx, auth.Principal{
 		Role: auth.RoleDefaultSubmitter,
 	}))
@@ -672,8 +678,8 @@ func TestMCPPrincipalScoping(t *testing.T) {
 		t.Fatalf("expected only default episode in list_episodes, got %+v", defList.Episodes)
 	}
 
-	// 3. Missing principal in context must fail closed (never escalate to admin).
-	unauthSession := connectSessionWithContext(t, srv, context.Background())
+	// Missing principal in context must fail closed (never escalate to admin).
+	unauthSession := connectSessionWithContext(t, srv, t.Context())
 	if res, err := unauthSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "list_podcasts",
 		Arguments: map[string]any{},
@@ -681,7 +687,7 @@ func TestMCPPrincipalScoping(t *testing.T) {
 		t.Fatalf("expected IsError when principal is missing, got err=%v res=%+v", err, res)
 	}
 
-	// 4. Deferred enqueue (AC-2) returns QUEUED with episode_id and related-task handle.
+	// Deferred enqueue (AC-2) returns QUEUED with episode_id and related-task handle.
 	application.Jobs = failingDispatcher{err: errors.New("cloud run 503")}
 	defRes, err := adminSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name: "publish_agent_update",

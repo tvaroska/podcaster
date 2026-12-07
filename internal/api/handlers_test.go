@@ -74,17 +74,21 @@ func testApp(t *testing.T) (*app.App, *config.Config, http.Handler) {
 		MaxTitleLength:     episode.DefaultMaxTitleLength,
 		WorkerTimeout:      time.Minute,
 	}
-	application, err := app.Open(context.Background(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	application, err := app.Open(t.Context(), cfg, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = application.Close() })
+	mcpSrv, err := mcpserver.NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	h := &Handler{
 		App:   application,
 		Cfg:   cfg,
 		Cover: sharedTestCover(),
 		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
-		MCP:   mcpserver.HTTPHandler(mcpserver.NewServer(application)),
+		MCP:   mcpserver.HTTPHandler(mcpSrv),
 	}
 	return application, cfg, h.Router()
 }
@@ -215,20 +219,23 @@ func TestCreateAndFeed(t *testing.T) {
 
 func TestMCPPublishTool(t *testing.T) {
 	application, _, _ := testApp(t)
-	server := mcpserver.NewServer(application)
+	server, err := mcpserver.NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
 	client := mcpsdk.NewClient(&mcpsdk.Implementation{Name: "test", Version: "v0.0.1"}, nil)
 	t1, t2 := mcpsdk.NewInMemoryTransports()
-	adminCtx := auth.WithPrincipal(context.Background(), auth.Principal{Role: auth.RoleAdmin})
+	adminCtx := auth.WithPrincipal(t.Context(), auth.Principal{Role: auth.RoleAdmin})
 	if _, err := server.Connect(adminCtx, t1, nil); err != nil {
 		t.Fatal(err)
 	}
-	session, err := client.Connect(context.Background(), t2, nil)
+	session, err := client.Connect(t.Context(), t2, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = session.Close() })
 
-	res, err := session.CallTool(context.Background(), &mcpsdk.CallToolParams{
+	res, err := session.CallTool(t.Context(), &mcpsdk.CallToolParams{
 		Name: "publish_agent_update",
 		Arguments: map[string]any{
 			"title":    "MCP Briefing",
@@ -304,7 +311,7 @@ func TestAudioSignedURLRedirect(t *testing.T) {
 		AudioURI:  "audio/ep_signed.mp3",
 		CreatedAt: time.Now().UTC(),
 	}
-	if err := app.Store.Create(context.Background(), ep); err != nil {
+	if err := app.Store.Create(t.Context(), ep); err != nil {
 		t.Fatal(err)
 	}
 
@@ -481,14 +488,14 @@ func TestReadyzAndEndpoints(t *testing.T) {
 		return rr
 	}
 
-	// 1. /readyz
+	// /readyz
 	readyRR := httptest.NewRecorder()
 	h.ServeHTTP(readyRR, httptest.NewRequest(http.MethodGet, "/readyz", nil))
 	if readyRR.Code != http.StatusOK || !strings.Contains(readyRR.Body.String(), `"status":"ready"`) {
 		t.Fatalf("readyz %d %s", readyRR.Code, readyRR.Body.String())
 	}
 
-	// 2. Cover Last-Modified and If-Modified-Since caching
+	// Cover Last-Modified and If-Modified-Since caching
 	coverRR := httptest.NewRecorder()
 	h.ServeHTTP(coverRR, httptest.NewRequest(http.MethodGet, "/cover.png", nil))
 	lastMod := coverRR.Header().Get("Last-Modified")
@@ -503,7 +510,7 @@ func TestReadyzAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 304 Not Modified, got %d", imsRR.Code)
 	}
 
-	// 3. Create podcast, duplicate 409, GET /v1/podcasts, GET /v1/podcasts/{id}
+	// Create podcast, duplicate 409, GET /v1/podcasts, GET /v1/podcasts/{id}
 	rr := agent(http.MethodPost, "/v1/podcasts", `{"id":"carol","title":"Carol Show"}`)
 	if rr.Code != http.StatusCreated {
 		t.Fatalf("create carol %d %s", rr.Code, rr.Body.String())
@@ -545,13 +552,13 @@ func TestReadyzAndEndpoints(t *testing.T) {
 		t.Fatalf("expected 404 for unknown podcast, got %d", notFoundPodcastRR.Code)
 	}
 
-	// 4. POST /v1/podcasts/{id}/episodes with mismatched body podcast_id -> 422
+	// POST /v1/podcasts/{id}/episodes with mismatched body podcast_id -> 422
 	mismatchRR := agent(http.MethodPost, "/v1/podcasts/carol/episodes", `{"title":"Valid Title","content":"Good morning Carol, this is a valid script body.","podcast_id":"bob"}`)
 	if mismatchRR.Code != http.StatusUnprocessableEntity {
 		t.Fatalf("expected 422 on mismatched podcast_id, got %d %s", mismatchRR.Code, mismatchRR.Body.String())
 	}
 
-	// 5. GET /v1/episodes with only_default=true and limit > 100 clamping
+	// GET /v1/episodes with only_default=true and limit > 100 clamping
 	defEpRR := agent(http.MethodPost, "/v1/episodes", `{"title":"Default Ep","content":"Good morning. This episode belongs to the default feed."}`)
 	if defEpRR.Code != http.StatusAccepted {
 		t.Fatalf("create default ep %d %s", defEpRR.Code, defEpRR.Body.String())
@@ -589,7 +596,7 @@ func TestReadyzAndEndpoints(t *testing.T) {
 		t.Fatalf("expected only Default Ep, got %+v", defEps.Episodes)
 	}
 
-	// 6. requirePodcastFeed returns 500 without WWW-Authenticate on transient store errors
+	// requirePodcastFeed returns 500 without WWW-Authenticate on transient store errors
 	origStore := application.Store
 	application.Store = &failingPodcastStore{Store: origStore, getPodcastErr: io.ErrUnexpectedEOF}
 	defer func() { application.Store = origStore }()
@@ -623,7 +630,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		return rr
 	}
 
-	// 1. Default-feed submit key (AGENT_API_KEY when ADMIN_API_KEY is set) cannot create or list podcasts
+	// Default-feed submit key (AGENT_API_KEY when ADMIN_API_KEY is set) cannot create or list podcasts
 	if rr := callWithKey("default-submit-key", http.MethodPost, "/v1/podcasts", `{"id":"alice","title":"Alice Briefing"}`); rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when default-submit-key creates podcast, got %d %s", rr.Code, rr.Body.String())
 	}
@@ -631,7 +638,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		t.Fatalf("expected 403 when default-submit-key lists podcasts, got %d", rr.Code)
 	}
 
-	// 2. Super key (ADMIN_API_KEY) creates alice and bob, returning per-user submit_key
+	// Super key (ADMIN_API_KEY) creates alice and bob, returning per-user submit_key
 	aliceRR := callWithKey("super-admin-key", http.MethodPost, "/v1/podcasts", `{"id":"alice","title":"Alice Briefing"}`)
 	if aliceRR.Code != http.StatusCreated {
 		t.Fatalf("admin create alice: %d %s", aliceRR.Code, aliceRR.Body.String())
@@ -652,7 +659,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		t.Fatalf("admin create bob: %d %s", bobRR.Code, bobRR.Body.String())
 	}
 
-	// 3. Default-feed submit key can publish to default feed, but 403 on alice's podcast
+	// Default-feed submit key can publish to default feed, but 403 on alice's podcast
 	defEpRR := callWithKey("default-submit-key", http.MethodPost, "/v1/episodes", `{"title":"Default Briefing","content":"Good morning. This is a default feed update."}`)
 	if defEpRR.Code != http.StatusAccepted {
 		t.Fatalf("default submitter default episode: %d %s", defEpRR.Code, defEpRR.Body.String())
@@ -678,7 +685,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		t.Fatalf("expected 403 when default-submit-key lists alice episodes, got %d", rr.Code)
 	}
 
-	// 4. Per-user submit_key (aliceSubmitKey) permissions
+	// Per-user submit_key (aliceSubmitKey) permissions
 	// Can publish via /v1/podcasts/alice/episodes
 	aliceEp1RR := callWithKey(aliceSubmitKey, http.MethodPost, "/v1/podcasts/alice/episodes", `{"title":"Alice Ep 1","content":"Good morning Alice. First private update."}`)
 	if aliceEp1RR.Code != http.StatusAccepted {
@@ -763,7 +770,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		t.Fatalf("default-submit-key list leaked per-show episodes: %+v", defListed.Episodes)
 	}
 
-	// 5. Per-user submit_key CANNOT read RSS feed (/p/alice/podcast.xml)
+	// Per-user submit_key CANNOT read RSS feed (/p/alice/podcast.xml)
 	for _, req := range []*http.Request{
 		func() *http.Request {
 			r := httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml", nil)
@@ -784,7 +791,7 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		}
 	}
 
-	// 6. Listener credential rotation via POST /v1/podcasts/alice/rotate
+	// Listener credential rotation via POST /v1/podcasts/alice/rotate
 	rotRR := callWithKey(aliceSubmitKey, http.MethodPost, "/v1/podcasts/alice/rotate", "")
 	if rotRR.Code != http.StatusOK {
 		t.Fatalf("rotate alice: %d %s", rotRR.Code, rotRR.Body.String())
@@ -877,7 +884,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 		return rr
 	}
 
-	// 1. Create podcast with custom image_url
+	// Create podcast with custom image_url
 	createRR := callWithKey("super-admin-key", http.MethodPost, "/v1/podcasts", `{
 		"id":"alice",
 		"title":"Alice Briefing",
@@ -907,7 +914,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 	_ = json.Unmarshal(bobRR.Body.Bytes(), &bob)
 	bobTok, _ := bob["token"].(string)
 
-	// 2. PATCH /v1/podcasts/alice using alice's submit_key
+	// PATCH /v1/podcasts/alice using alice's submit_key
 	patchShowRR := callWithKey(aliceSubmitKey, http.MethodPatch, "/v1/podcasts/alice", `{
 		"title":"Alice Executive Briefing",
 		"description":"Updated description for Alice",
@@ -942,7 +949,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 		t.Fatalf("expected 422 on bad image_url, got %d %s", rr.Code, rr.Body.String())
 	}
 
-	// 3. Publish episode with description, image_url, and chapters
+	// Publish episode with description, image_url, and chapters
 	epRR := callWithKey(aliceSubmitKey, http.MethodPost, "/v1/podcasts/alice/episodes", `{
 		"title":"Morning Episode",
 		"content":"Good morning Alice. Here is the full spoken transcript for today.",
@@ -977,7 +984,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 		time.Sleep(25 * time.Millisecond)
 	}
 
-	// 4. PATCH /v1/episodes/{id}
+	// PATCH /v1/episodes/{id}
 	patchEpRR := callWithKey(aliceSubmitKey, http.MethodPatch, "/v1/episodes/"+createdEp.EpisodeID, `{
 		"title":"Morning Episode (Updated)",
 		"description":"Updated episode show notes.",
@@ -1017,7 +1024,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 		t.Fatalf("expected 422 on empty title update, got %d", rr.Code)
 	}
 
-	// 5. Verify RSS feed /p/alice/podcast.xml includes updated show & episode metadata and chapters
+	// Verify RSS feed /p/alice/podcast.xml includes updated show & episode metadata and chapters
 	feedRR := httptest.NewRecorder()
 	h.ServeHTTP(feedRR, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+aliceTok, nil))
 	if feedRR.Code != http.StatusOK {
@@ -1040,7 +1047,7 @@ func TestPodcastAndEpisodeMetadataUpdatesAndChapters(t *testing.T) {
 		}
 	}
 
-	// 6. Verify GET /p/alice/episodes/{ep}/chapters.json and cross-show isolation
+	// Verify GET /p/alice/episodes/{ep}/chapters.json and cross-show isolation
 	chapRR := httptest.NewRecorder()
 	h.ServeHTTP(chapRR, httptest.NewRequest(http.MethodGet, "/p/alice/episodes/"+createdEp.EpisodeID+"/chapters.json?token="+aliceTok, nil))
 	if chapRR.Code != http.StatusOK {
@@ -1115,7 +1122,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 	epPNG1, epURI1 := makeInlinePNG(t, color.RGBA{R: 40, G: 60, B: 220, A: 255})
 	epPNG2, epURI2 := makeInlinePNG(t, color.RGBA{R: 220, G: 180, B: 20, A: 255})
 
-	// 1. POST /v1/podcasts with inline data URI
+	// POST /v1/podcasts with inline data URI
 	createPodRR := call(http.MethodPost, "/v1/podcasts", `{"id":"alice","title":"Alice Inline Show","image_url":"`+podURI1+`"}`)
 	if createPodRR.Code != http.StatusCreated {
 		t.Fatalf("create alice: %d %s", createPodRR.Code, createPodRR.Body.String())
@@ -1136,7 +1143,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 		t.Fatalf("GET /p/alice/cover.png status=%d len=%d want=%d", coverRR.Code, coverRR.Body.Len(), len(podPNG1))
 	}
 
-	// 2. PATCH /v1/podcasts/alice with updated inline data URI
+	// PATCH /v1/podcasts/alice with updated inline data URI
 	patchPodRR := call(http.MethodPatch, "/v1/podcasts/alice", `{"image_url":"`+podURI2+`"}`)
 	if patchPodRR.Code != http.StatusOK {
 		t.Fatalf("patch alice: %d %s", patchPodRR.Code, patchPodRR.Body.String())
@@ -1147,7 +1154,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 		t.Fatalf("GET /p/alice/cover.png after patch status=%d bytes mismatch", coverRR2.Code)
 	}
 
-	// 3. POST /v1/episodes for alice with inline data URI
+	// POST /v1/episodes for alice with inline data URI
 	createEpRR := call(http.MethodPost, "/v1/episodes", `{"title":"Inline Art Episode","content":"Good morning Alice. This episode has an inline PNG cover.","podcast_id":"alice","image_url":"`+epURI1+`"}`)
 	if createEpRR.Code != http.StatusAccepted {
 		t.Fatalf("create episode: %d %s", createEpRR.Code, createEpRR.Body.String())
@@ -1198,7 +1205,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 		t.Fatalf("expected 404 on wrong show episode cover route, got %d", wrongShowRR.Code)
 	}
 
-	// 4. PATCH /v1/episodes/{id} with new inline data URI
+	// PATCH /v1/episodes/{id} with new inline data URI
 	patchEpRR := call(http.MethodPatch, "/v1/episodes/"+createdEp.EpisodeID, `{"image_url":"`+epURI2+`"}`)
 	if patchEpRR.Code != http.StatusOK {
 		t.Fatalf("patch episode: %d %s", patchEpRR.Code, patchEpRR.Body.String())
@@ -1209,7 +1216,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 		t.Fatalf("GET /p/alice/episodes/%s/cover.png after patch status=%d bytes mismatch", createdEp.EpisodeID, epCoverRR2.Code)
 	}
 
-	// 5. Verify RSS feed <itunes:image> has HTTP URLs (never raw data: URIs)
+	// Verify RSS feed <itunes:image> has HTTP URLs (never raw data: URIs)
 	feedRR := httptest.NewRecorder()
 	h.ServeHTTP(feedRR, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+aliceTok, nil))
 	if feedRR.Code != http.StatusOK {
@@ -1229,7 +1236,7 @@ func TestInlineCoverEndToEnd(t *testing.T) {
 
 func TestPodcastXMLPreservesRequestOrderWhenWorkersFinishOutOfOrder(t *testing.T) {
 	application, _, h := testApp(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	createRR := httptest.NewRecorder()
 	createReq := httptest.NewRequest(http.MethodPost, "/v1/podcasts", strings.NewReader(`{"id":"alice","title":"Alice Flight Prep"}`))
@@ -1303,7 +1310,7 @@ func TestPodcastXMLPreservesRequestOrderWhenWorkersFinishOutOfOrder(t *testing.T
 func TestFeedListsEveryReadyEpisode(t *testing.T) {
 	t.Parallel()
 	application, _, h := testApp(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	show, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice Archive"})
 	if err != nil {
@@ -1367,7 +1374,7 @@ func (s *errorOpenStorage) Open(ctx context.Context, key string) (storage.Object
 func TestCoverStorageErrorIsNot200(t *testing.T) {
 	t.Parallel()
 	application, _, h := testApp(t)
-	ctx := context.Background()
+	ctx := t.Context()
 
 	if _, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"}); err != nil {
 		t.Fatal(err)
@@ -1552,7 +1559,7 @@ func TestMCPOverHTTPHonoursKeyTier(t *testing.T) {
 	cfg.AdminAPIKey = "super-admin-key"
 	cfg.AgentAPIKey = "default-submit-key"
 
-	ctx := context.Background()
+	ctx := t.Context()
 	alice, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"})
 	if err != nil {
 		t.Fatal(err)
@@ -1602,15 +1609,15 @@ func TestMCPOverHTTPHonoursKeyTier(t *testing.T) {
 		return isErr
 	}
 
-	// 1. Missing bearer -> 401.
+	// Missing bearer -> 401.
 	if code, _ := callMCP(h, "", "list_podcasts", map[string]any{}); code != http.StatusUnauthorized {
 		t.Fatalf("missing bearer on /mcp: got %d, want 401", code)
 	}
-	// 2. Admin key can list_podcasts.
+	// Admin key can list_podcasts.
 	if code, body := callMCP(h, "super-admin-key", "list_podcasts", map[string]any{}); code != http.StatusOK || isToolError(body) {
 		t.Fatalf("admin list_podcasts failed: code=%d body=%v", code, body)
 	}
-	// 3. Default submitter cannot list_podcasts or publish to alice.
+	// Default submitter cannot list_podcasts or publish to alice.
 	if code, body := callMCP(h, "default-submit-key", "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
 		t.Fatalf("default submitter list_podcasts must be denied: code=%d body=%v", code, body)
 	}
@@ -1619,7 +1626,7 @@ func TestMCPOverHTTPHonoursKeyTier(t *testing.T) {
 	}); code != http.StatusOK || !isToolError(body) {
 		t.Fatalf("default submitter publish to alice must be denied: code=%d body=%v", code, body)
 	}
-	// 4. Per-show key (alice) cannot list_podcasts or publish to bob, CAN publish to alice.
+	// Per-show key (alice) cannot list_podcasts or publish to bob, CAN publish to alice.
 	if code, body := callMCP(h, alice.SubmitKey, "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
 		t.Fatalf("alice list_podcasts must be denied: code=%d body=%v", code, body)
 	}
@@ -1633,9 +1640,323 @@ func TestMCPOverHTTPHonoursKeyTier(t *testing.T) {
 	}); code != http.StatusOK || isToolError(body) {
 		t.Fatalf("alice publish via HTTP MCP failed: code=%d body=%v", code, body)
 	}
-	// 5. Bare MCP HTTPHandler without principal middleware must fail closed (never act as admin).
-	bare := mcpserver.HTTPHandler(mcpserver.NewServer(application))
+	// Bare MCP HTTPHandler without principal middleware must fail closed (never act as admin).
+	bareSrv, err := mcpserver.NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bare := mcpserver.HTTPHandler(bareSrv)
 	if code, body := callMCP(bare, "", "list_podcasts", map[string]any{}); code != http.StatusOK || !isToolError(body) {
 		t.Fatalf("bare MCP handler without principal must fail closed: code=%d body=%v", code, body)
+	}
+}
+
+type failingEpisodeStore struct {
+	store.Store
+	getErr error
+}
+
+func (s *failingEpisodeStore) Get(ctx context.Context, id string) (*episode.Episode, error) {
+	if s.getErr != nil {
+		return nil, s.getErr
+	}
+	return s.Store.Get(ctx, id)
+}
+
+func TestRESTAndMCPShareLimitsAndErrors(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+	ctx := t.Context()
+
+	postMCP := func(payload map[string]any) *httptest.ResponseRecorder {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set("MCP-Protocol-Version", mcpserver.ProtocolVersion20260728)
+		if method, ok := payload["method"].(string); ok && method != "" {
+			req.Header.Set("Mcp-Method", method)
+		}
+		if params, ok := payload["params"].(map[string]any); ok {
+			if name, ok := params["name"].(string); ok && name != "" {
+				req.Header.Set("Mcp-Name", name)
+			}
+		}
+		req.Header.Set("Authorization", "Bearer secret-key")
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+	statelessMeta := map[string]any{
+		mcpsdk.MetaKeyProtocolVersion:    mcpserver.ProtocolVersion20260728,
+		mcpsdk.MetaKeyClientCapabilities: map[string]any{},
+	}
+
+	// A 4 MiB binary inline PNG (~5.33 MiB base64 JSON) succeeds on both REST and MCP.
+	bigPNG := make([]byte, 4<<20)
+	copy(bigPNG, []byte{137, 80, 78, 71, 13, 10, 26, 10})
+	bigURI := "data:image/png;base64," + base64.StdEncoding.EncodeToString(bigPNG)
+
+	restCreateBody, err := json.Marshal(map[string]any{
+		"id":        "alice",
+		"title":     "Alice 4 MiB Cover",
+		"image_url": bigURI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	restReq := httptest.NewRequest(http.MethodPost, "/v1/podcasts", bytes.NewReader(restCreateBody))
+	restReq.Header.Set("Content-Type", "application/json")
+	restReq.Header.Set("Authorization", "Bearer secret-key")
+	restRR := httptest.NewRecorder()
+	h.ServeHTTP(restRR, restReq)
+	if restRR.Code != http.StatusCreated {
+		t.Fatalf("REST 4 MiB inline cover: got %d %s", restRR.Code, restRR.Body.String())
+	}
+
+	mcpBigRR := postMCP(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      1,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"_meta": statelessMeta,
+			"name":  "update_podcast",
+			"arguments": map[string]any{
+				"podcast_id": "alice",
+				"image_url":  bigURI,
+			},
+		},
+	})
+	if mcpBigRR.Code != http.StatusOK {
+		t.Fatalf("MCP 4 MiB inline cover: got HTTP %d %s", mcpBigRR.Code, mcpBigRR.Body.String())
+	}
+	var mcpBigResp map[string]any
+	if err := json.Unmarshal(mcpBigRR.Body.Bytes(), &mcpBigResp); err != nil {
+		t.Fatal(err)
+	}
+	if res, _ := mcpBigResp["result"].(map[string]any); res["isError"] == true || mcpBigResp["error"] != nil {
+		t.Fatalf("MCP 4 MiB inline cover returned error: %v", mcpBigResp)
+	}
+
+	// Oversized (> 8 MiB) body returns 413 on both REST and MCP.
+	oversized := `{"title":"Too Big","content":"` + strings.Repeat("a", int(app.MaxRequestBodyBytes)+1024) + `"}`
+	restOverReq := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(oversized))
+	restOverReq.Header.Set("Content-Type", "application/json")
+	restOverReq.Header.Set("Authorization", "Bearer secret-key")
+	restOverRR := httptest.NewRecorder()
+	h.ServeHTTP(restOverRR, restOverReq)
+	if restOverRR.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("REST oversized body: got %d, want 413", restOverRR.Code)
+	}
+
+	mcpOverRR := postMCP(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"_meta": statelessMeta,
+			"name":  "publish_agent_update",
+			"arguments": map[string]any{
+				"title":   "Too Big",
+				"content": strings.Repeat("a", int(app.MaxRequestBodyBytes)+1024),
+			},
+		},
+	})
+	if mcpOverRR.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("MCP oversized body: got %d, want 413", mcpOverRR.Code)
+	}
+
+	// Oversized 200,000-character cancel reason is rejected via MCP tasks/cancel and not persisted.
+	pendEp := &episode.Episode{
+		ID:         "ep_cancel_limit",
+		Title:      "Cancel Limit Test",
+		ScriptText: "Hello world.",
+		Status:     episode.StatusPending,
+		CreatedAt:  time.Now().UTC(),
+	}
+	if err := application.Store.Create(ctx, pendEp); err != nil {
+		t.Fatal(err)
+	}
+	cancelRR := postMCP(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tasks/cancel",
+		"params": map[string]any{
+			"_meta":  statelessMeta,
+			"taskId": pendEp.ID,
+			"reason": strings.Repeat("r", 200_000),
+		},
+	})
+	var cancelResp map[string]any
+	if err := json.Unmarshal(cancelRR.Body.Bytes(), &cancelResp); err != nil {
+		t.Fatalf("decode cancel response (status %d): %v", cancelRR.Code, err)
+	}
+	if cancelResp["error"] == nil {
+		t.Fatalf("expected error on 200k cancel reason, got %v", cancelResp)
+	}
+	afterCancel, err := application.Store.Get(ctx, pendEp.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if afterCancel.Status != episode.StatusPending || afterCancel.ErrorMessage != "" {
+		t.Fatalf("oversized cancel reason mutated episode: %+v", afterCancel)
+	}
+
+	// Internal store errors are sanitized on both REST and MCP (no raw store error leaked).
+	origStore := application.Store
+	secretErr := "sqlite internal secret path /var/lib/podcaster.db"
+	application.Store = &failingEpisodeStore{Store: origStore, getErr: errors.New(secretErr)}
+	defer func() { application.Store = origStore }()
+
+	restErrReq := httptest.NewRequest(http.MethodGet, "/v1/episodes/"+pendEp.ID, nil)
+	restErrReq.Header.Set("Authorization", "Bearer secret-key")
+	restErrRR := httptest.NewRecorder()
+	h.ServeHTTP(restErrRR, restErrReq)
+	if restErrRR.Code != http.StatusInternalServerError {
+		t.Fatalf("REST store error: got %d, want 500", restErrRR.Code)
+	}
+	if strings.Contains(restErrRR.Body.String(), secretErr) {
+		t.Fatalf("REST leaked internal store error: %s", restErrRR.Body.String())
+	}
+
+	mcpToolErrRR := postMCP(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      4,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"_meta": statelessMeta,
+			"name":  "get_episode_status",
+			"arguments": map[string]any{
+				"episode_id": pendEp.ID,
+			},
+		},
+	})
+	if strings.Contains(mcpToolErrRR.Body.String(), secretErr) {
+		t.Fatalf("MCP tool leaked internal store error: %s", mcpToolErrRR.Body.String())
+	}
+
+	mcpTaskErrRR := postMCP(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      5,
+		"method":  "tasks/get",
+		"params": map[string]any{
+			"_meta":  statelessMeta,
+			"taskId": pendEp.ID,
+		},
+	})
+	if strings.Contains(mcpTaskErrRR.Body.String(), secretErr) {
+		t.Fatalf("MCP tasks/get leaked internal store error: %s", mcpTaskErrRR.Body.String())
+	}
+}
+
+func TestClearedCoverAndUnreadyChapters(t *testing.T) {
+	t.Parallel()
+	application, _, h := testApp(t)
+	ctx := t.Context()
+
+	call := func(method, path, body string) *httptest.ResponseRecorder {
+		rr := httptest.NewRecorder()
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		req.Header.Set("Authorization", "Bearer secret-key")
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	podPNG, podURI := makeInlinePNG(t, color.RGBA{R: 180, G: 30, B: 30, A: 255})
+	epPNG, epURI := makeInlinePNG(t, color.RGBA{R: 30, G: 30, B: 180, A: 255})
+
+	createPodRR := call(http.MethodPost, "/v1/podcasts", `{"id":"alice","title":"Alice","image_url":"`+podURI+`"}`)
+	if createPodRR.Code != http.StatusCreated {
+		t.Fatalf("create alice: %d %s", createPodRR.Code, createPodRR.Body.String())
+	}
+	var alice map[string]any
+	_ = json.Unmarshal(createPodRR.Body.Bytes(), &alice)
+	aliceTok, _ := alice["token"].(string)
+
+	ep, err := application.CreateEpisode(ctx, episode.CreateInput{
+		Title:     "Alice Ep",
+		Content:   "Good morning Alice. Inline cover clear check.",
+		PodcastID: "alice",
+		ImageURL:  epURI,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify inline covers serve before clearing.
+	rr := httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/p/alice/cover.png", nil))
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), podPNG) {
+		t.Fatalf("expected inline podcast cover before clear, status=%d", rr.Code)
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/p/alice/episodes/"+ep.ID+"/cover.png", nil))
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), epPNG) {
+		t.Fatalf("expected inline episode cover before clear, status=%d", rr.Code)
+	}
+
+	// Clearing episode cover falls back to show cover; clearing show cover falls back to built-in default cover.
+	if patchRR := call(http.MethodPatch, "/v1/episodes/"+ep.ID, `{"image_url":""}`); patchRR.Code != http.StatusOK {
+		t.Fatalf("clear episode cover: %d %s", patchRR.Code, patchRR.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/p/alice/episodes/"+ep.ID+"/cover.png", nil))
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), podPNG) {
+		t.Fatalf("expected cleared episode cover to fall back to show cover, status=%d", rr.Code)
+	}
+
+	if patchRR := call(http.MethodPatch, "/v1/podcasts/alice", `{"image_url":""}`); patchRR.Code != http.StatusOK {
+		t.Fatalf("clear podcast cover: %d %s", patchRR.Code, patchRR.Body.String())
+	}
+	rr = httptest.NewRecorder()
+	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/p/alice/cover.png", nil))
+	if rr.Code != http.StatusOK || !bytes.Equal(rr.Body.Bytes(), sharedTestCover()) {
+		t.Fatalf("expected cleared podcast cover to fall back to default cover, status=%d", rr.Code)
+	}
+
+	// chapters.json must 404 until episode is READY.
+	now := time.Now().UTC()
+	for _, st := range []episode.Status{episode.StatusPending, episode.StatusProcessing, episode.StatusFailed} {
+		id := "ep_chap_" + strings.ToLower(string(st))
+		seed := &episode.Episode{
+			ID:         id,
+			PodcastID:  "alice",
+			Title:      "Unready",
+			ScriptText: "x",
+			Status:     st,
+			Chapters:   []episode.Chapter{{StartSeconds: 0, Title: "Intro"}},
+			CreatedAt:  now,
+		}
+		if err := application.Store.Create(ctx, seed); err != nil {
+			t.Fatal(err)
+		}
+		crr := httptest.NewRecorder()
+		h.ServeHTTP(crr, httptest.NewRequest(http.MethodGet, "/p/alice/episodes/"+id+"/chapters.json?token="+aliceTok, nil))
+		if crr.Code != http.StatusNotFound {
+			t.Fatalf("chapters.json for %s episode: got %d, want 404", st, crr.Code)
+		}
+	}
+	readyEp := &episode.Episode{
+		ID:         "ep_chap_ready",
+		PodcastID:  "alice",
+		Title:      "Ready",
+		ScriptText: "x",
+		Status:     episode.StatusReady,
+		Chapters:   []episode.Chapter{{StartSeconds: 0, Title: "Intro"}},
+		CreatedAt:  now,
+	}
+	if err := application.Store.Create(ctx, readyEp); err != nil {
+		t.Fatal(err)
+	}
+	crr := httptest.NewRecorder()
+	h.ServeHTTP(crr, httptest.NewRequest(http.MethodGet, "/p/alice/episodes/ep_chap_ready/chapters.json?token="+aliceTok, nil))
+	if crr.Code != http.StatusOK {
+		t.Fatalf("chapters.json for READY episode: got %d, want 200", crr.Code)
 	}
 }

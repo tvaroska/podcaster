@@ -27,7 +27,7 @@ func main() {
 		os.Exit(1)
 	}
 	if cfg.DevDefaults {
-		log.Warn("running with development defaults; set AGENT_API_KEY, FEED_USERNAME, and FEED_PASSWORD for production")
+		log.Warn("running with development defaults; set AGENT_API_KEY, FEED_USERNAME, FEED_PASSWORD, and FEED_TOKEN for production")
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -60,7 +60,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	mcp := mcpserver.NewServer(application)
+	mcp, err := mcpserver.NewServer(application)
+	if err != nil {
+		log.Error("mcp server", "err", err)
+		os.Exit(1)
+	}
 	h := &api.Handler{
 		App:   application,
 		Cfg:   cfg,

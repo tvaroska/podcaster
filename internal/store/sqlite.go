@@ -11,7 +11,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
 
@@ -262,10 +261,11 @@ func (s *SQLite) MutateEpisode(ctx context.Context, id string, fn func(ep *episo
 	if err != nil {
 		return nil, err
 	}
+	snapshot := cloneEpisode(ep)
 	origID := ep.ID
 	origCreatedAt := ep.CreatedAt
 	if err := fn(ep); err != nil {
-		return ep, err
+		return snapshot, err
 	}
 	ep.ID = origID
 	ep.CreatedAt = origCreatedAt
@@ -328,16 +328,23 @@ func (s *SQLite) CompareAndSwapStatus(ctx context.Context, id string, from, to e
 	return ep, nil
 }
 
-func (s *SQLite) Delete(ctx context.Context, id string) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM episodes WHERE id=?`, id)
-	if err != nil {
-		return err
+func cloneEpisode(ep *episode.Episode) *episode.Episode {
+	if ep == nil {
+		return nil
 	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
+	cp := *ep
+	if len(ep.Chapters) > 0 {
+		cp.Chapters = append([]episode.Chapter(nil), ep.Chapters...)
 	}
-	return nil
+	if ep.ClaimedAt != nil {
+		t := *ep.ClaimedAt
+		cp.ClaimedAt = &t
+	}
+	if ep.PublishedAt != nil {
+		t := *ep.PublishedAt
+		cp.PublishedAt = &t
+	}
+	return &cp
 }
 
 func (s *SQLite) Ping(ctx context.Context) error {
@@ -528,30 +535,14 @@ func (s *SQLite) GetPodcastBySubmitKey(ctx context.Context, submitKey string) (*
 	if submitKey == "" {
 		return nil, ErrNotFound
 	}
-	rows, err := s.db.QueryContext(ctx, `
+	row := s.db.QueryRowContext(ctx, `
 SELECT id, title, description, author, image_url, username, password, token, submit_key, created_at
-FROM podcasts WHERE submit_key != ''`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var match *podcast.Podcast
-	for rows.Next() {
-		p, err := scanPodcast(rows)
-		if err != nil {
-			return nil, err
-		}
-		if auth.APIKeyMatch(submitKey, p.SubmitKey) && match == nil {
-			match = p
-		}
-	}
-	if err := rows.Err(); err != nil {
-		return nil, err
-	}
-	if match == nil {
+FROM podcasts WHERE submit_key = ? LIMIT 1`, submitKey)
+	p, err := scanPodcast(row)
+	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return match, nil
+	return p, err
 }
 
 func scanPodcast(row rowScanner) (*podcast.Podcast, error) {

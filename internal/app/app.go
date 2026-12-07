@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/config"
@@ -22,7 +23,48 @@ import (
 	"github.com/tvaroska/podcaster/internal/worker"
 )
 
-const enqueueFailurePrefix = "failed to enqueue synthesis job: "
+const (
+	enqueueFailurePrefix = "failed to enqueue synthesis job: "
+	// MaxRequestBodyBytes is the single request body limit shared by REST and MCP
+	// (8 MiB JSON body allows up to 5 MiB base64-encoded inline artwork).
+	MaxRequestBodyBytes int64 = 8 << 20
+)
+
+// ErrorKind classifies domain/store failures uniformly for REST and MCP surfaces.
+type ErrorKind int
+
+const (
+	ErrKindInternal ErrorKind = iota
+	ErrKindValidation
+	ErrKindNotFound
+	ErrKindAlreadyExists
+	ErrKindConflict
+)
+
+// ClassifyError maps an application or store error into a client-safe ErrorKind
+// and message without leaking raw database or filesystem error strings.
+func ClassifyError(err error, fallback string) (ErrorKind, string) {
+	if err == nil {
+		return ErrKindInternal, ""
+	}
+	var ve *episode.ValidationError
+	if errors.As(err, &ve) {
+		return ErrKindValidation, ve.Error()
+	}
+	if errors.Is(err, store.ErrNotFound) {
+		return ErrKindNotFound, "not found"
+	}
+	if errors.Is(err, store.ErrAlreadyExists) {
+		return ErrKindAlreadyExists, "already exists"
+	}
+	if errors.Is(err, store.ErrConflict) {
+		return ErrKindConflict, "conflict"
+	}
+	if fallback == "" {
+		fallback = "internal server error"
+	}
+	return ErrKindInternal, fallback
+}
 
 // DeferredEnqueueError indicates the episode was persisted in PENDING status but
 // immediate job dispatch failed; Reconcile will re-enqueue it automatically.
@@ -220,6 +262,11 @@ func (a *App) UpdateEpisode(ctx context.Context, id string, in episode.UpdateInp
 		}
 		return nil, fmt.Errorf("update episode: %w", err)
 	}
+	if in.ImageURL != nil && len(inlineImageData) == 0 && a.Storage != nil && *in.ImageURL != a.baseURL()+ep.CoverPath() {
+		if derr := a.Storage.Delete(ctx, cover.EpisodeCoverKey(ep.ID)); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+			return nil, fmt.Errorf("delete episode cover: %w", derr)
+		}
+	}
 	a.logger().Info("episode updated", "episode_id", ep.ID)
 	return ep, nil
 }
@@ -231,7 +278,16 @@ func (a *App) CancelEpisode(ctx context.Context, id, reason string) (*episode.Ep
 	if id == "" {
 		return nil, &episode.ValidationError{Field: "episode_id", Message: "episode_id is required"}
 	}
+	if !utf8.ValidString(reason) {
+		return nil, &episode.ValidationError{Field: "reason", Message: "reason must be valid UTF-8"}
+	}
 	reason = strings.TrimSpace(reason)
+	if utf8.RuneCountInString(reason) > episode.DefaultMaxCancelReasonLength {
+		return nil, &episode.ValidationError{
+			Field:   "reason",
+			Message: fmt.Sprintf("reason must be at most %d characters", episode.DefaultMaxCancelReasonLength),
+		}
+	}
 	if reason == "" {
 		reason = "cancelled by client"
 	}
@@ -416,6 +472,11 @@ func (a *App) UpdatePodcast(ctx context.Context, id string, in podcast.UpdateInp
 		}
 		return nil, fmt.Errorf("update podcast: %w", err)
 	}
+	if in.ImageURL != nil && len(inlineImageData) == 0 && a.Storage != nil && *in.ImageURL != a.baseURL()+p.CoverPath() {
+		if derr := a.Storage.Delete(ctx, cover.PodcastCoverKey(p.ID)); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+			return nil, fmt.Errorf("delete podcast cover: %w", derr)
+		}
+	}
 	a.logger().Info("podcast updated", "podcast_id", p.ID)
 	return p, nil
 }
@@ -502,14 +563,14 @@ func (a *App) AuthenticateBearer(ctx context.Context, token string) (auth.Princi
 			return auth.Principal{Role: auth.RoleAdmin}, true, nil
 		}
 	}
-	if a.Store == nil {
+	if a.Store == nil || !podcast.IsSubmitKeyFormat(token) {
 		return auth.Principal{}, false, nil
 	}
 	p, err := a.Store.GetPodcastBySubmitKey(ctx, token)
-	if err == nil && p != nil {
+	if err == nil && p != nil && auth.APIKeyMatch(token, p.SubmitKey) {
 		return auth.Principal{Role: auth.RolePodcastSubmitter, PodcastID: p.ID}, true, nil
 	}
-	if errors.Is(err, store.ErrNotFound) {
+	if err == nil || errors.Is(err, store.ErrNotFound) {
 		return auth.Principal{}, false, nil
 	}
 	return auth.Principal{}, false, err
@@ -629,6 +690,8 @@ func (a *App) Close() error {
 // Options controls optional bootstrap behaviour.
 type Options struct {
 	DisableDispatcher bool
+	TaskAttempt       int
+	RetryManaged      bool
 }
 
 // Open constructs store, storage, TTS, and the job dispatcher from config.
@@ -666,13 +729,18 @@ func OpenWithOptions(ctx context.Context, cfg *config.Config, log *slog.Logger, 
 	}
 	a.Engine = eng
 
+	workerMaxRetries := 0
+	if opts.RetryManaged {
+		workerMaxRetries = cfg.WorkerMaxRetries
+	}
 	a.Worker = &worker.Worker{
 		Store:        a.Store,
 		Storage:      a.Storage,
 		Engine:       a.Engine,
 		FFmpegBin:    cfg.FFmpegBin,
 		DefaultVoice: cfg.DefaultVoice,
-		MaxRetries:   cfg.WorkerMaxRetries,
+		MaxRetries:   workerMaxRetries,
+		TaskAttempt:  opts.TaskAttempt,
 		Log:          log,
 	}
 

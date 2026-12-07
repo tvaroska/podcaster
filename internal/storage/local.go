@@ -65,6 +65,14 @@ func (l *Local) Put(_ context.Context, key string, r io.Reader, _ int64, _ strin
 		_ = os.Remove(tmp)
 		return closeErr
 	}
+	if isImmutableAudioKey(key) {
+		err := os.Link(tmp, path)
+		_ = os.Remove(tmp)
+		if err != nil && !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		return nil
+	}
 	if err := os.Rename(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return err
@@ -110,26 +118,6 @@ func (l *Local) Delete(_ context.Context, key string) error {
 		return ErrNotFound
 	}
 	return err
-}
-
-func (l *Local) Stat(_ context.Context, key string) (ObjectMeta, error) {
-	path, err := l.resolve(key)
-	if err != nil {
-		return ObjectMeta{}, err
-	}
-	st, err := os.Stat(path)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return ObjectMeta{}, ErrNotFound
-		}
-		return ObjectMeta{}, err
-	}
-	return ObjectMeta{
-		Key:          key,
-		Size:         st.Size(),
-		LastModified: st.ModTime(),
-		ContentType:  sniffContentType(key),
-	}, nil
 }
 
 type fileObject struct {

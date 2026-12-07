@@ -21,7 +21,7 @@ set -a && source .env && set +a
 | `ADMIN_API_KEY` | — | Optional super key for REST + MCP (required to create/list shows via `POST /v1/podcasts` and `GET /v1/podcasts` when set; when unset, `AGENT_API_KEY` acts as the super key). |
 | `AGENT_API_KEY` | `dev-agent-key` in local mode | Bearer token for REST + MCP (acts as super key when `ADMIN_API_KEY` is unset, or default-feed submit key when `ADMIN_API_KEY` is set) |
 | `FEED_USERNAME` / `FEED_PASSWORD` | `podcast` / `podcast` in local mode | HTTP Basic for the **default** show (`/podcast.xml`) |
-| `FEED_TOKEN` | `dev-feed-token` in local mode | Default-show `?token=`; derived from user:pass if empty |
+| `FEED_TOKEN` | `dev-feed-token` in local mode only when `FEED_PASSWORD` is also defaulted | Default-show `?token=`; derived from `FEED_USERNAME:FEED_PASSWORD` if empty |
 | `STORE_BACKEND` | `sqlite` | `sqlite` or `firestore` |
 | `SQLITE_PATH` | `data/podcaster.db` | SQLite file |
 | `GCP_PROJECT` | — | Required for Firestore, GCS, Cloud Run Jobs (falls back to `GOOGLE_CLOUD_PROJECT`) |
@@ -69,8 +69,9 @@ set -a && source .env && set +a
 | `MAX_CONTENT_LENGTH` | `100000` | Ingest validation |
 | `MAX_TITLE_LENGTH` | `200` | Ingest validation |
 | `PODCASTER_DEV` | unset | Fill missing documented local secrets when all backends (`STORE_BACKEND`, `STORAGE_BACKEND`, `JOB_BACKEND`) are local |
+| `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS` | `false` | Explicit opt-in to allow loopback `PUBLIC_BASE_URL`, `JOB_BACKEND=local` (server), or `TTS_ENGINE=mock` (worker / non-`cloudrun` server) on Firestore/GCS backends |
 
-When all three backends are local (`sqlite`, `local`, `local`), the process fills in any missing documented development secrets (`AGENT_API_KEY`, `FEED_USERNAME`, `FEED_PASSWORD`, `FEED_TOKEN`) and logs a warning. `Validate()` only checks that secrets are *non-empty* — documented `dev-agent-key` / `podcast` values are accepted if explicitly set on Firestore/GCS. Bootstrap generates random secrets; use those.
+Malformed numeric, boolean, or duration environment variables fail fast at startup. When all three backends are local (`sqlite`, `local`, `local`), the process fills in any missing documented development secrets (`AGENT_API_KEY`, `FEED_USERNAME`, `FEED_PASSWORD`, and `FEED_TOKEN` only when `FEED_PASSWORD` is also defaulted) and logs a warning. On cloud backends (`firestore`/`gcs`/`cloudrun`), server startup rejects loopback `PUBLIC_BASE_URL` and `JOB_BACKEND=local` (and `TTS_ENGINE=mock` unless `JOB_BACKEND=cloudrun`), while worker startup rejects `TTS_ENGINE=mock`, unless `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1` is explicitly set. `Validate()` only checks that secrets are *non-empty* — bootstrap generates random secrets; use those.
 
 Per-user shows (`POST /v1/podcasts`) store **their own** publisher `submit_key` and listener `username`/`password`/`token` in the metadata store (`podcasts` table / Firestore collection). They do not use `FEED_*`. Listener credentials can be rotated via `POST /v1/podcasts/{id}/rotate` (or MCP `rotate_podcast_credentials`).
 
@@ -193,7 +194,7 @@ gcloud secrets versions access latest --secret=feed-username --project=$PROJECT
 gcloud secrets versions access latest --secret=feed-password --project=$PROJECT
 ```
 
-The worker binary also requires `AGENT_API_KEY` + feed creds at startup even though it does not serve HTTP (`config.Validate`). Mount the same secrets on the Job.
+The worker binary validates its configuration via `config.FromEnvWorker()` / `ValidateWorker()` (it still checks non-empty `AGENT_API_KEY` + feed creds, and rejects `TTS_ENGINE=mock` on Firestore/GCS unless `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1`, while allowing `JOB_BACKEND=local` and omitting `PUBLIC_BASE_URL`). Mount the same secrets on the Job.
 
 ### 2. Build both images
 
@@ -205,7 +206,7 @@ gcloud builds submit \
   --timeout=1800s
 ```
 
-`deploy/cloudbuild.yaml` substitutions must be `_NAME` (underscore prefix). `_TAG` defaults to `latest`. Worker image is large; Hugging Face/GitHub fetches during Docker build take ~5 minutes.
+`deploy/cloudbuild.yaml` substitutions must be `_NAME` (underscore prefix). `_TAG` defaults to empty (`""`), so pass `_TAG=latest` (or a release tag) explicitly. Worker image is large; GitHub fetches during Docker build take ~5 minutes.
 
 Produces:
 
@@ -269,7 +270,7 @@ gcloud run deploy podcaster \
   --allow-unauthenticated \
   --port=8080 --cpu=1 --memory=512Mi --timeout=3600 \
   --min-instances=0 --max-instances=4 \
-  --set-env-vars="^;^STORE_BACKEND=firestore;STORAGE_BACKEND=gcs;JOB_BACKEND=cloudrun;TTS_ENGINE=mock;GCP_PROJECT=$PROJECT;GCS_BUCKET=$BUCKET;CLOUD_RUN_JOB_NAME=podcaster-worker;CLOUD_RUN_REGION=$REGION;VOICE_ALLOWLIST=af_heart,af_bella,am_adam,am_fenrir,am_michael,bf_emma,bm_george" \
+  --set-env-vars="^;^STORE_BACKEND=firestore;STORAGE_BACKEND=gcs;JOB_BACKEND=cloudrun;TTS_ENGINE=mock;PUBLIC_BASE_URL=https://placeholder.invalid;GCP_PROJECT=$PROJECT;GCS_BUCKET=$BUCKET;CLOUD_RUN_JOB_NAME=podcaster-worker;CLOUD_RUN_REGION=$REGION;VOICE_ALLOWLIST=af_heart,af_bella,am_adam,am_fenrir,am_michael,bf_emma,bm_george" \
   --set-secrets=AGENT_API_KEY=agent-api-key:latest,FEED_USERNAME=feed-username:latest,FEED_PASSWORD=feed-password:latest,FEED_TOKEN=feed-token:latest
 
 URL=$(gcloud run services describe podcaster --project=$PROJECT --region=$REGION --format='value(status.url)')

@@ -29,12 +29,31 @@ func TestPortableRepoHygieneAndLinks(t *testing.T) {
 		t.Fatalf("AGENTS.md exceeds 24 KB cap (%d bytes)", agentsInfo.Size())
 	}
 
+	criticalInfo, err := os.Stat(filepath.Join(repoRoot, "CRITICAL.md"))
+	if err != nil {
+		t.Fatalf("missing CRITICAL.md: %v", err)
+	}
+	if criticalInfo.Size() > 5_000 {
+		t.Fatalf("CRITICAL.md exceeds 5 KB cap (%d bytes)", criticalInfo.Size())
+	}
+
 	decisionsInfo, err := os.Stat(filepath.Join(repoRoot, "DECISIONS.md"))
 	if err != nil {
 		t.Fatalf("missing DECISIONS.md: %v", err)
 	}
 	if decisionsInfo.Size() > 25_000 {
 		t.Fatalf("DECISIONS.md exceeds 25 KB cap (%d bytes)", decisionsInfo.Size())
+	}
+
+	gitignoreBytes, err := os.ReadFile(filepath.Join(repoRoot, ".gitignore"))
+	if err != nil {
+		t.Fatalf("missing .gitignore: %v", err)
+	}
+	gitignoreText := string(gitignoreBytes)
+	for _, pat := range []string{"\n.env\n", "\n.env.*\n"} {
+		if !strings.Contains("\n"+gitignoreText+"\n", pat) {
+			t.Fatalf(".gitignore must cover %q", strings.TrimSpace(pat))
+		}
 	}
 
 	claudePath := filepath.Join(repoRoot, "CLAUDE.md")
@@ -50,8 +69,13 @@ func TestPortableRepoHygieneAndLinks(t *testing.T) {
 		regexp.MustCompile("/usr/local/" + "google/home|\\.c\\.googlers\\.com"),
 		regexp.MustCompile("file" + ":///"),
 		regexp.MustCompile(`\b` + "b" + `/\d{6,}\b`),
+		regexp.MustCompile(`(?m)(?:^|[\s(\[` + "`" + `])` + "go" + `/[a-zA-Z0-9][a-zA-Z0-9._-]{2,}`),
 		regexp.MustCompile("//" + "depot/"),
-		regexp.MustCompile("~/" + "customers|~/" + "notes|~/" + "ideas|~/" + "robotics"),
+		regexp.MustCompile(`\b` + "google" + `3\b`),
+		regexp.MustCompile("~/" + "customers|~/" + "notes|~/" + "ideas|~/" + "robotics|~/" + "projects"),
+		regexp.MustCompile(`https://storage\.cloud\.` + `google\.com/`),
+		regexp.MustCompile(`\bLinux-\d+\.\d+\.\d+-`),
+		regexp.MustCompile(`gemini-4\.0-(pro|carbon|flash)`),
 	}
 
 	mdLinkRe := regexp.MustCompile(`\[[^\]]+\]\(([^)\s]+)\)`)
@@ -81,6 +105,18 @@ func TestPortableRepoHygieneAndLinks(t *testing.T) {
 		for _, re := range forbidden {
 			if m := re.FindString(text); m != "" {
 				t.Errorf("%s: forbidden non-portable pattern %q", rel, m)
+			}
+		}
+
+		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+			nonBlank := 0
+			for _, line := range strings.Split(text, "\n") {
+				if strings.TrimSpace(line) != "" {
+					nonBlank++
+				}
+			}
+			if nonBlank > 800 {
+				t.Errorf("%s: exceeds 800 non-blank lines (%d)", rel, nonBlank)
 			}
 		}
 

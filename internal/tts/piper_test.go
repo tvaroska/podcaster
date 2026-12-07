@@ -1,7 +1,6 @@
 package tts
 
 import (
-	"context"
 	"io"
 	"os"
 	"path/filepath"
@@ -59,7 +58,7 @@ printf "ID3fakemp3data" > "$last"
 
 	t.Run("voice basename resolution", func(t *testing.T) {
 		_ = os.Remove(argsLog)
-		res, err := eng.Synthesize(context.Background(), "Hello world. Second sentence.", "en_US-amy-medium")
+		res, err := eng.Synthesize(t.Context(), "Hello world. Second sentence.", "en_US-amy-medium")
 		if err != nil {
 			t.Fatalf("Synthesize failed: %v", err)
 		}
@@ -88,7 +87,7 @@ printf "ID3fakemp3data" > "$last"
 	})
 
 	t.Run("rejects path traversal in voiceID", func(t *testing.T) {
-		if _, err := eng.Synthesize(context.Background(), "Hello world.", "../evil"); err == nil {
+		if _, err := eng.Synthesize(t.Context(), "Hello world.", "../evil"); err == nil {
 			t.Fatal("expected error for traversal voiceID")
 		}
 	})

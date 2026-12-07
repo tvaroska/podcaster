@@ -275,48 +275,62 @@ func TestBuildRequestOrderWithOutOfOrderCompletion(t *testing.T) {
 	}
 }
 
-func TestBuildSameSecondBurstStrictlyDecreasingPubDate(t *testing.T) {
+func TestBuildPubDateStableAcrossFetches(t *testing.T) {
 	ch := Channel{Title: "Burst Show", Link: "https://podcast.example.com"}
 	base := time.Date(2026, 12, 3, 17, 49, 53, 0, time.UTC)
 	pubLater := base.Add(2 * time.Minute)
 
-	eps := []*episode.Episode{
-		{
-			ID: "ep_p1", Title: "Part 1", ScriptText: "One", Status: episode.StatusReady,
-			CreatedAt: base.Add(100 * time.Millisecond), PublishedAt: &pubLater,
-		},
-		{
-			ID: "ep_p3", Title: "Part 3", ScriptText: "Three", Status: episode.StatusReady,
-			CreatedAt: base.Add(500 * time.Millisecond), PublishedAt: &pubLater,
-		},
-		{
-			ID: "ep_p2", Title: "Part 2", ScriptText: "Two", Status: episode.StatusReady,
-			CreatedAt: base.Add(300 * time.Millisecond), PublishedAt: &pubLater,
-		},
+	p1 := &episode.Episode{
+		ID: "ep_p1", Title: "Part 1", ScriptText: "One", Status: episode.StatusReady,
+		CreatedAt: base.Add(100 * time.Millisecond), PublishedAt: &pubLater,
+	}
+	p2Pending := &episode.Episode{
+		ID: "ep_p2", Title: "Part 2", ScriptText: "Two", Status: episode.StatusProcessing,
+		CreatedAt: base.Add(300 * time.Millisecond),
+	}
+	p3Pending := &episode.Episode{
+		ID: "ep_p3", Title: "Part 3", ScriptText: "Three", Status: episode.StatusPending,
+		CreatedAt: base.Add(500 * time.Millisecond),
 	}
 
-	xmlb, err := Build(ch, eps, ItemOptions{BaseURL: "https://podcast.example.com"})
+	firstXML, err := Build(ch, []*episode.Episode{p1, p2Pending, p3Pending}, ItemOptions{BaseURL: "https://podcast.example.com"})
 	if err != nil {
 		t.Fatal(err)
 	}
-	doc := decodeRSS(t, xmlb)
-	if len(doc.Channel.Items) != 3 {
-		t.Fatalf("got %d items, want 3", len(doc.Channel.Items))
+	firstDoc := decodeRSS(t, firstXML)
+	if len(firstDoc.Channel.Items) != 1 || firstDoc.Channel.Items[0].GUID != "ep_p1" {
+		t.Fatalf("unexpected initial feed items: %+v", firstDoc.Channel.Items)
+	}
+	initialP1Pub := firstDoc.Channel.Items[0].PubDate
+
+	p2Ready := *p2Pending
+	p2Ready.Status = episode.StatusReady
+	p2Ready.PublishedAt = &pubLater
+	p3Ready := *p3Pending
+	p3Ready.Status = episode.StatusReady
+	p3Ready.PublishedAt = &pubLater
+
+	secondXML, err := Build(ch, []*episode.Episode{p1, &p3Ready, &p2Ready}, ItemOptions{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondDoc := decodeRSS(t, secondXML)
+	if len(secondDoc.Channel.Items) != 3 {
+		t.Fatalf("got %d items, want 3", len(secondDoc.Channel.Items))
 	}
 
 	wantGUIDs := []string{"ep_p3", "ep_p2", "ep_p1"}
-	wantPubs := []string{
-		base.Format(time.RFC1123Z),
-		base.Add(-1 * time.Second).Format(time.RFC1123Z),
-		base.Add(-2 * time.Second).Format(time.RFC1123Z),
+	wantPub := base.Format(time.RFC1123Z)
+	for i, it := range secondDoc.Channel.Items {
+		if it.GUID != wantGUIDs[i] {
+			t.Errorf("item[%d] GUID = %s, want %s", i, it.GUID, wantGUIDs[i])
+		}
+		if it.PubDate != wantPub {
+			t.Errorf("item[%d] pubDate = %q, want %q", i, it.PubDate, wantPub)
+		}
 	}
-	for i := range doc.Channel.Items {
-		if doc.Channel.Items[i].GUID != wantGUIDs[i] {
-			t.Errorf("item[%d] GUID = %s, want %s", i, doc.Channel.Items[i].GUID, wantGUIDs[i])
-		}
-		if doc.Channel.Items[i].PubDate != wantPubs[i] {
-			t.Errorf("item[%d] pubDate = %q, want %q", i, doc.Channel.Items[i].PubDate, wantPubs[i])
-		}
+	if secondDoc.Channel.Items[2].PubDate != initialP1Pub {
+		t.Fatalf("ep_p1 pubDate mutated across fetches: first=%q second=%q", initialP1Pub, secondDoc.Channel.Items[2].PubDate)
 	}
 }
 

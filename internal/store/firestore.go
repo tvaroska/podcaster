@@ -11,7 +11,6 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
-	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
 )
@@ -317,14 +316,6 @@ func (s *Firestore) CompareAndSwapStatus(ctx context.Context, id string, from, t
 	return out, err
 }
 
-func (s *Firestore) Delete(ctx context.Context, id string) error {
-	_, err := s.col().Doc(id).Delete(ctx, firestore.Exists)
-	if status.Code(err) == codes.NotFound {
-		return ErrNotFound
-	}
-	return err
-}
-
 func (s *Firestore) Ping(ctx context.Context) error {
 	_, err := s.col().Limit(1).Documents(ctx).GetAll()
 	return err
@@ -474,11 +465,7 @@ func (s *Firestore) GetPodcastBySubmitKey(ctx context.Context, submitKey string)
 	if err := snap.DataTo(&d); err != nil {
 		return nil, err
 	}
-	p := podcastFromDoc(d)
-	if !auth.APIKeyMatch(submitKey, p.SubmitKey) {
-		return nil, ErrNotFound
-	}
-	return p, nil
+	return podcastFromDoc(d), nil
 }
 
 func podcastFromDoc(d fsPodcastDoc) *podcast.Podcast {

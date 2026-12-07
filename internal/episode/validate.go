@@ -13,9 +13,10 @@ import (
 )
 
 const (
-	DefaultMinContentLength = 10
-	DefaultMaxContentLength = 100_000
-	DefaultMaxTitleLength   = 200
+	DefaultMinContentLength      = 10
+	DefaultMaxContentLength      = 100_000
+	DefaultMaxTitleLength        = 200
+	DefaultMaxCancelReasonLength = 500
 )
 
 // Limits holds payload validation bounds. Zero values fall back to defaults.

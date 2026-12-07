@@ -60,12 +60,21 @@ fi
 
 ensure_index() {
   echo "    index: $*"
-  gcloud firestore indexes composite create \
+  local out rc=0
+  out="$(gcloud firestore indexes composite create \
     --project="$PROJECT" \
     --database='(default)' \
     --collection-group=episodes \
     --query-scope=COLLECTION \
-    "$@" >/dev/null 2>&1 || true
+    "$@" 2>&1)" || rc=$?
+  if [[ $rc -ne 0 ]]; then
+    if [[ "$out" == *"ALREADY_EXISTS"* || "$out" == *"already exists"* ]]; then
+      echo "    index already exists (ok)"
+      return 0
+    fi
+    echo "$out" >&2
+    return "$rc"
+  fi
 }
 
 echo "==> firestore composite indexes (matches deploy/firestore.indexes.json)"

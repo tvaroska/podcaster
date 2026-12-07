@@ -230,7 +230,7 @@ make build
 | `ADMIN_API_KEY` | — | Optional super key for creating/listing shows (`POST/GET /v1/podcasts`). When unset, `AGENT_API_KEY` acts as the super key. |
 | `AGENT_API_KEY` | `dev-agent-key` | Bearer for REST + MCP (default-feed submit key when `ADMIN_API_KEY` is set; super key otherwise) |
 | `FEED_USERNAME` / `FEED_PASSWORD` | `podcast` / `podcast` | Default show only |
-| `FEED_TOKEN` | `dev-feed-token` | Default show `?token=` |
+| `FEED_TOKEN` | `dev-feed-token` *(only when `FEED_PASSWORD` is defaulted)* | Default show `?token=`; derived from `FEED_USERNAME:FEED_PASSWORD` if empty |
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Absolute links in RSS. Must be the URL listeners use. |
 | `STORE_BACKEND` | `sqlite` | `firestore` in GCP |
 | `STORAGE_BACKEND` | `local` | `gcs` in GCP |
@@ -242,8 +242,9 @@ make build
 | `DEFAULT_VOICE` | `af_heart` | Default narrator (`af_heart`, `af_bella`, `am_adam`, `am_fenrir`, `am_michael`, `bf_emma`, `bm_george`, …) |
 | `CLOUD_RUN_JOB_NAME` | — | Job name. Do not set `CLOUD_RUN_JOB` on a Cloud Run Service (reserved). |
 | `GCP_PROJECT` / `GCS_BUCKET` | — | Required for Firestore / GCS |
+| `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS` | `false` | Opt-in to allow loopback `PUBLIC_BASE_URL`, `JOB_BACKEND=local`, or `TTS_ENGINE=mock` on cloud backends |
 
-`Validate()` only checks that secrets are **non-empty**. `dev-agent-key` / `podcast` are accepted even with Firestore and GCS. Generate real secrets for production (the bootstrap script does).
+Malformed numeric, boolean, or duration env vars fail fast at startup. On cloud backends (`firestore`/`gcs`/`cloudrun`), startup rejects loopback `PUBLIC_BASE_URL`, `JOB_BACKEND=local` (server), and `TTS_ENGINE=mock` (worker / non-`cloudrun` server) unless `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1`. `Validate()` checks that secrets are **non-empty** — generate real secrets for production (the bootstrap script does).
 
 Full table: [docs/deployment.md](docs/deployment.md).
 

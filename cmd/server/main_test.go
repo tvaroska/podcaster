@@ -10,7 +10,7 @@ import (
 )
 
 func TestReconcileLoop(t *testing.T) {
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 
 	var calls atomic.Int32

@@ -257,27 +257,6 @@ var nonSplittingAbbreviations = map[string]bool{
 	"approx": true, "est": true, "dept": true, "gov": true, "u.s": true, "u.k": true, "e.u": true,
 }
 
-// Preprocess strips SSML and Markdown formatting, normalizes acronyms, proper
-// nouns, and structural headers, and splits text into paragraph- and
-// sentence-aware TTS chunks.
-func Preprocess(text string) []string {
-	chunks := PreprocessWithBreaks(text)
-	if len(chunks) == 0 {
-		return nil
-	}
-	out := make([]string, len(chunks))
-	for i, c := range chunks {
-		out[i] = c.Text
-	}
-	return out
-}
-
-// PreprocessWithBreaks performs full text normalization and returns chunks annotated
-// with paragraph/section break boundaries and optional inline chapter markers.
-func PreprocessWithBreaks(text string) []Chunk {
-	return PreprocessWithOptions(text, PreprocessOptions{})
-}
-
 type chapterSegment struct {
 	title string
 	body  string

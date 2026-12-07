@@ -237,12 +237,12 @@ Content-Type: application/json
 | `content` | yes | 10–100 000 characters (`MIN_CONTENT_LENGTH`, `MAX_CONTENT_LENGTH`), valid UTF-8. Spoken script; inline `[CHAPTER: <Title>]` markers are extracted before synthesis and resolved to exact WAV-sample timestamps, while SSML tags and Markdown formatting (headings, bold/italic, code fences, links, raw URLs, bullet markers) are cleaned and split into chunks within Kokoro's 510-phoneme budget. |
 | `description` | no | Optional episode show notes / summary (distinct from the `content` TTS script), up to `MAX_CONTENT_LENGTH` characters. |
 | `voice_id` | no | Defaults to `DEFAULT_VOICE` (`af_heart`). Built-in Kokoro v1.0 English voices include US female (`af_heart`, `af_alloy`, `af_aoede`, `af_bella`, `af_jessica`, `af_kore`, `af_nicole`, `af_nova`, `af_river`, `af_sarah`, `af_sky`), US male (`am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`, `am_santa`), UK female (`bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`), and UK male (`bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`). Rejected if `VOICE_ALLOWLIST` is set and the id is not listed. |
-| `category` | no | Shown in the RSS `<category>` and description prefix. |
+| `category` | no | Shown in the RSS `<category>`, and prefixed to `<description>` only when `description` is omitted. |
 | `image_url` | no | Optional per-episode artwork (`http://` or `https://` URL, or inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` up to 5 MiB), rendered as `<itunes:image>` on the RSS `<item>`. Inline data URIs are stored in object storage and rewritten to `/episodes/{id}/cover.png` (or `/p/{podcast_id}/episodes/{id}/cover.png`). |
 | `chapters` | no | Optional array of chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. When `content` also includes inline `[CHAPTER: <Title>]` markers, the worker resolves exact sample-accurate `start_seconds` and merges any matching chapter `url` / `image_url` metadata. |
 | `podcast_id` | no | Show slug. Empty publishes to the default `/podcast.xml` feed. |
 
-Unknown JSON fields are rejected (`400`).
+Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (`413`, shared with `/mcp`).
 
 **Response `202 Accepted`**
 
@@ -255,14 +255,15 @@ Unknown JSON fields are rejected (`400`).
 }
 ```
 
-(`podcast_id` is omitted when publishing to the default feed.)
+(`podcast_id` is omitted when publishing to the default feed. If immediate dispatch fails transiently, the episode stays `PENDING` for automatic `Reconcile` retry and the `202` response includes `"deferred": true`.)
 
 | Status | Meaning |
 | --- | --- |
 | `400` | Malformed JSON |
 | `401` | Bad bearer token |
+| `413` | Request body exceeds `8 MiB` |
 | `422` | Validation error (`{"error":"content: content must be at least 10 characters"}` or `{"error":"podcast_id: podcast not found"}`) |
-| `500` | Persist or enqueue failure |
+| `500` | Persist or cover storage failure |
 
 ### `GET /v1/episodes`
 
@@ -382,15 +383,14 @@ Notable channel tags:
 Notable `<item>` tags:
 
 - `enclosure url length type`, `itunes:duration`, `guid`
-- `<description>` and `<itunes:summary>`: Uses the episode's `description` (show notes) when set, falling back to `content` (`script_text`) or `title`, prefixed with `category: ` when `category` is non-empty.
-- `<content:encoded>`: Full episode show notes (`description` when set, plus the full `content` script/transcript).
+- `<description>`, `<itunes:summary>`, and `<content:encoded>`: All three render the same episode text: `description` (show notes) when set, falling back to `content` (`script_text`) or `title`, prefixed with `category: ` only when `description` is empty and `category` is non-empty, plus a plain-text `Chapters:` list when `chapters` are present (no raw script is appended when `description` is set).
 - `<itunes:image href="..."/>`: Per-episode artwork when the episode has a custom `image_url`.
 - `<psc:chapters version="1.2">` (`xmlns:psc="http://podlove.org/simple-chapters"`): Inline Podlove Simple Chapters (`<psc:chapter start="HH:MM:SS" title="..." href="..." image="..."/>`) rendered when the episode has `chapters`.
 - `<podcast:chapters url="..." type="application/json+chapters"/>` (`xmlns:podcast="https://podcastindex.org/namespace/1.0"`): Points to `/episodes/{id}/chapters.json?token=...` (default feed) or `/p/{id}/episodes/{ep}/chapters.json?token=...` (per-user show) when the episode has `chapters`.
 
 ### `GET /episodes/{id}/chapters.json` and `GET /p/{id}/episodes/{ep}/chapters.json`
 
-Serves an episode's chapter markers in the Podcasting 2.0 JSON Chapters format (`Content-Type: application/json+chapters; charset=utf-8`). `HEAD` is supported.
+Serves a `READY` episode's chapter markers in the Podcasting 2.0 JSON Chapters format (`Content-Type: application/json+chapters; charset=utf-8`). Returns `404` while the episode is `PENDING`, `PROCESSING`, or `FAILED`. `HEAD` is supported.
 
 - `GET /episodes/{id}/chapters.json`: Default-show episodes only (`podcast_id == ""`). Auth: default show's Basic Auth (`FEED_USERNAME` / `FEED_PASSWORD`) or `?token=`. Returns `404` if the episode belongs to a per-user show.
 - `GET /p/{id}/episodes/{ep}/chapters.json`: Scoped to show `{id}`. Auth: show `{id}`'s Basic Auth or `?token=`. Returns `404` if the episode does not exist or belongs to a different show.
@@ -439,9 +439,9 @@ Liveness (`/healthz`) always returns `200 {"status":"ok"}`. Readiness (`/readyz`
 
 ## MCP
 
-Stateless Streamable HTTP endpoint: `POST /mcp` (returns `405 Method Not Allowed` with `Allow: POST` on `GET`/`DELETE`, omits `Mcp-Session-Id`). Same 3-tier Bearer token as REST.
+Stateless Streamable HTTP endpoint: `POST /mcp` (returns `405 Method Not Allowed` with `Allow: POST` on `GET`/`DELETE`, omits `Mcp-Session-Id`). Shares the same 3-tier Bearer token, `8 MiB` (`413`) body limit, and sanitized error classifier as REST.
 
-- **Server implementation:** `podcaster` `v0.4.0`
+- **Server implementation:** `podcaster` `v0.6.0`
 - **Protocol:** MCP `2026-07-28` (`MCP-Protocol-Version: 2026-07-28`, `Mcp-Method: <method>`, `Mcp-Name: <tool>` on `tools/call`, per-request `_meta` carrying `io.modelcontextprotocol/protocolVersion` and `io.modelcontextprotocol/clientCapabilities`), plus backwards-compatible legacy JSON-RPC tool calls.
 - **Discovery & caching:** `server/discover` advertises `capabilities.extensions["io.modelcontextprotocol/tasks"]`, tools, and resources; static lists (`server/discover`, `tools/list`, `resources/templates/list`) carry `cacheScope: "public", ttlMs: 300000`, while principal-scoped reads (`resources/list`, `resources/read`) carry `cacheScope: "private"`.
 
@@ -453,8 +453,8 @@ Stateless Streamable HTTP endpoint: `POST /mcp` (returns `405 Method Not Allowed
 | --- | --- | --- |
 | `tasks/get` | `taskId` | Returns SEP-2663 task status (`working`, `completed`, `failed`, `cancelled`), linked `podcast://` URIs, and current episode payload. |
 | `tasks/update` | `taskId`, optional `title`, `description`, `category`, `image_url`, `chapters` | Updates episode metadata without re-running TTS and returns the updated task state. |
-| `tasks/cancel` | `taskId`, optional `reason` | Cancels a `PENDING` or `PROCESSING` episode (workers skip cancelled jobs; idempotent if already cancelled; rejects already `READY` episodes). |
-| `tasks/list` | optional `status`, `podcast_id`, `limit`, `offset` | Lists tasks visible to the authenticated principal. |
+| `tasks/cancel` | `taskId`, optional `reason` (`<= 500` chars) | Cancels a `PENDING` or `PROCESSING` episode (workers skip cancelled jobs; idempotent if already cancelled; rejects already `READY` episodes or invalid/oversized reasons). |
+| `tasks/list` | optional `status`, `podcast_id`, `limit`, `offset`, `cursor` | Lists tasks visible to the authenticated principal (filtered before `LIMIT`, returning `nextCursor` when more pages exist). |
 
 ### MCP Resources (`podcast://`)
 
