@@ -173,3 +173,75 @@ func TestFirestoreIndexesMatchQueries(t *testing.T) {
 		}
 	}
 }
+
+func TestFirestoreInvalidDocumentIDs(t *testing.T) {
+	valid := []string{
+		"ep_0123456789abcdef",
+		"daily-news",
+		"__",
+		"___",
+		"__prefix",
+		"suffix__",
+		strings.Repeat("a", 1500),
+		strings.Repeat("é", 750),
+	}
+	for _, id := range valid {
+		if !validFirestoreDocID(id) {
+			t.Fatalf("expected validFirestoreDocID(%q) = true", id[:min(32, len(id))])
+		}
+	}
+
+	invalid := []string{
+		"",
+		".",
+		"..",
+		"a/b",
+		"a/b/c",
+		"\xff",
+		"__reserved__",
+		"____",
+		strings.Repeat("a", 1501),
+		strings.Repeat("é", 751),
+	}
+	// Nil client guarantees every guarded method returns before touching the SDK or starting a tx.
+	var fs Firestore
+	ctx := t.Context()
+	for _, id := range invalid {
+		if validFirestoreDocID(id) {
+			t.Fatalf("expected validFirestoreDocID(%q) = false", id[:min(32, len(id))])
+		}
+		if err := fs.Create(ctx, &episode.Episode{ID: id}); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("Create(%q) = %v, want non-ErrNotFound error", id[:min(32, len(id))], err)
+		}
+		if err := fs.CreatePodcast(ctx, &podcast.Podcast{ID: id}); err == nil || errors.Is(err, ErrNotFound) {
+			t.Fatalf("CreatePodcast(%q) = %v, want non-ErrNotFound error", id[:min(32, len(id))], err)
+		}
+		if _, err := fs.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Get(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if err := fs.Update(ctx, &episode.Episode{ID: id}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("Update(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if _, err := fs.MutateEpisode(ctx, id, func(*episode.Episode) error {
+			t.Fatal("MutateEpisode callback ran for invalid ID")
+			return nil
+		}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("MutateEpisode(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if _, err := fs.CompareAndSwapStatus(ctx, id, episode.StatusPending, episode.StatusProcessing); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("CompareAndSwapStatus(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if _, err := fs.GetPodcast(ctx, id); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("GetPodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if err := fs.UpdatePodcast(ctx, &podcast.Podcast{ID: id}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("UpdatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+		if _, err := fs.MutatePodcast(ctx, id, func(*podcast.Podcast) error {
+			t.Fatal("MutatePodcast callback ran for invalid ID")
+			return nil
+		}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("MutatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+		}
+	}
+}

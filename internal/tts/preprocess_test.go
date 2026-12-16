@@ -350,3 +350,58 @@ Today we examine vLLM throughput and NVLink scaling.
 		t.Fatalf("expected phonetics applied to spoken body: %q", chunks[1].Text)
 	}
 }
+
+func TestPreprocessKeepsTextAroundAngleBracketsAndYears(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "same_line_angle", in: "p50 <p99 and >2x", want: "p50 <p99 and >2x"},
+		{name: "math_no_space", in: "If a<b and b>c", want: "If a<b and b>c"},
+		{name: "allowlisted_name_without_attr", in: "If a<s and s>c", want: "If a<s and s>c"},
+		{name: "generics", in: "Map<String, List<Int>>", want: "Map<String, List<Int>>"},
+		{name: "uppercase_single_letter_generics", in: "List<S>, Option<P>, Box<W>", want: "List<S>, Option<P>, Box<W>"},
+		{name: "closing_tag_with_attr", in: `</speak x="1">Hi`, want: `</speak x="1">Hi`},
+		{name: "multiline_open_tag", in: "<speak\nversion=\"1.1\">Hi</speak>", want: "<speak version=\"1.1\">Hi"},
+		{name: "escaped_ssml", in: "Use &lt;speak&gt; tags.", want: "Use <speak> tags."},
+		{name: "escaped_chapter_literal", in: "Literal &#91;CHAPTER: Fake&#93; text.", want: "Literal [CHAPTER: Fake] text."},
+		{name: "wrapped_year", in: "2025. Next sentence", want: "2025. Next sentence"},
+		{name: "wrapped_year_line2", in: "Shipped in late\n2025. Next sentence", want: "Shipped in late 2025. Next sentence"},
+		{name: "ordered_list_1_and_2_digits", in: "1. First item.\n12. Twelfth item.", want: "First item. Twelfth item."},
+		{name: "valid_ssml_attrs", in: `<prosody rate='fast' pitch="+2st">Go</prosody>`, want: "Go"},
+		{name: "valid_ssml_vendor_hyphen_and_token", in: `<mstts:express-as style="cheerful">Hi</mstts:express-as> <amazon:auto-breaths/> <token>now.</token>`, want: "Hi now."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			chunks := preprocessTexts(tc.in)
+			if len(chunks) != 1 || chunks[0] != tc.want {
+				t.Fatalf("got %q, want [%q]", chunks, tc.want)
+			}
+		})
+	}
+
+	t.Run("cross_chapter_angle", func(t *testing.T) {
+		script := "goal was <p99 under ten ms.\n\n[CHAPTER: Mid]\n\nnow >2x the old baseline."
+		chunks := PreprocessWithOptions(script, PreprocessOptions{})
+		if len(chunks) != 2 {
+			t.Fatalf("expected 2 chunks, got %d: %+v", len(chunks), chunks)
+		}
+		if chunks[0].ChapterTitle != "" || chunks[0].Text != "goal was <p99 under ten ms." {
+			t.Fatalf("chunk 0 = %+v", chunks[0])
+		}
+		if chunks[1].ChapterTitle != "Mid" || chunks[1].Text != "now >2x the old baseline." {
+			t.Fatalf("chunk 1 = %+v", chunks[1])
+		}
+	})
+
+	t.Run("chapter_title_entities_and_leading_ssml", func(t *testing.T) {
+		chunks := PreprocessWithOptions("<speak>[CHAPTER: Q&amp;A <emphasis>Live</emphasis>] Hello.</speak>", PreprocessOptions{})
+		if len(chunks) != 1 {
+			t.Fatalf("expected 1 chunk, got %d: %+v", len(chunks), chunks)
+		}
+		if chunks[0].ChapterTitle != "Q&A Live" || chunks[0].Text != "Hello." {
+			t.Fatalf("chunk 0 = %+v", chunks[0])
+		}
+	})
+}

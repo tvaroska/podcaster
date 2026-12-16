@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -402,6 +403,34 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if err := s.UpdatePodcast(ctx, &podcast.Podcast{ID: "missing", Title: "Missing"}); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("UpdatePodcast missing: got %v, want ErrNotFound", err)
+		}
+	})
+
+	t.Run("InvalidDocumentIDsReturnNotFound", func(t *testing.T) {
+		ctx := t.Context()
+		s := newStore(t)
+		for _, id := range []string{"", ".", "..", "a/b", "a/b/c", "\xff", "__reserved__", "____", strings.Repeat("a", 1501), strings.Repeat("é", 751)} {
+			if _, err := s.Get(ctx, id); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Get(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if err := s.Update(ctx, &episode.Episode{ID: id}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("Update(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if _, err := s.MutateEpisode(ctx, id, func(*episode.Episode) error { return nil }); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("MutateEpisode(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if _, err := s.CompareAndSwapStatus(ctx, id, episode.StatusPending, episode.StatusProcessing); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("CompareAndSwapStatus(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if _, err := s.GetPodcast(ctx, id); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("GetPodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if err := s.UpdatePodcast(ctx, &podcast.Podcast{ID: id}); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("UpdatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
+			if _, err := s.MutatePodcast(ctx, id, func(*podcast.Podcast) error { return nil }); !errors.Is(err, ErrNotFound) {
+				t.Fatalf("MutatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
+			}
 		}
 	})
 }

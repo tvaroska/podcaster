@@ -18,6 +18,7 @@ import (
 
 const (
 	feedPageSize      = 100
+	feedMaxItems      = 1000
 	coverWriteTimeout = 15 * time.Second
 )
 
@@ -68,6 +69,13 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 	} else {
 		filter.OnlyDefault = true
 	}
+	if r.Method == http.MethodHead {
+		// Auth and show lookup already ran in middleware; skip loading/rendering episodes (omits Content-Length).
+		w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, max-age=60")
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	var list []*episode.Episode
 	seen := make(map[string]struct{})
 	for offset := 0; ; offset += feedPageSize {
@@ -84,21 +92,27 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 				continue
 			}
 			seen[ep.ID] = struct{}{}
-			list = append(list, ep)
+			cp := *ep
+			if strings.TrimSpace(cp.Description) != "" {
+				cp.ScriptText = ""
+			} else {
+				cp.ScriptText = rss.FallbackExcerpt(cp.ScriptText)
+			}
+			list = append(list, &cp)
+			if len(list) >= feedMaxItems {
+				break
+			}
 		}
-		if len(page) < feedPageSize {
+		if len(page) < feedPageSize || len(list) >= feedMaxItems {
 			break
 		}
-	}
-	body, err := rss.Build(ch, list, opt)
-	if err != nil {
-		http.Error(w, "feed render failed", http.StatusInternalServerError)
-		return
 	}
 	w.Header().Set("Content-Type", "application/rss+xml; charset=utf-8")
 	w.Header().Set("Cache-Control", "private, max-age=60")
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write(body)
+	if err := rss.Write(w, ch, list, opt); err != nil {
+		h.logger().Error("feed render", "err", err)
+	}
 }
 
 func (h *Handler) chaptersJSON(w http.ResponseWriter, r *http.Request) {

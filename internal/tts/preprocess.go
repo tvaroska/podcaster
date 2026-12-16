@@ -9,18 +9,23 @@ import (
 )
 
 var (
-	ssmlTag       = regexp.MustCompile(`(?is)</?[a-zA-Z][a-zA-Z0-9:_-]*(?:\s+[^>]*)?/?>`)
+	// Allowlist lowercase single-line SSML tags only (Go RE2 \s matches \n, so use [ \t];
+	// W3C SSML element names are lowercase) with quoted attributes on open tags so prose
+	// comparisons and generics like List<S> or Map<String, List<Int>> survive intact.
+	ssmlTagNames  = `speak|break|emphasis|prosody|say-as|sub|phoneme|mark|p|s|voice|lang|audio|desc|lexicon|lookup|meta|metadata|token|w|mstts:[a-z][a-z-]*|amazon:[a-z][a-z-]*`
+	ssmlTag       = regexp.MustCompile(`<(?:(?:` + ssmlTagNames + `)(?:[ \t]+[a-zA-Z_:][\w:.-]*[ \t]*=[ \t]*(?:"[^"\n>]*"|'[^'\n>]*'))*[ \t]*/?|/(?:` + ssmlTagNames + `)[ \t]*)>`)
 	codeFenceLine = regexp.MustCompile(`(?m)^\s*` + "```" + `[^\n]*\n?`)
 	inlineCode    = regexp.MustCompile("`([^`\n]+)`")
 	mdImage       = regexp.MustCompile(`!\[([^\]]*)\]\([^)]+\)`)
 	mdLink        = regexp.MustCompile(`\[([^\]]+)\]\([^)]+\)`)
 	bareURL       = regexp.MustCompile(`https?://[^\s)>\]]+`)
 	mdHeading     = regexp.MustCompile(`(?m)^[ \t]*#{1,6}[ \t]+(.+?)[ \t]*$`)
-	mdBullet      = regexp.MustCompile(`(?m)^[ \t]*(?:[-*+]|\d+\.)[ \t]+`)
-	mdRule        = regexp.MustCompile(`(?m)^[ \t]*(?:[-*_][ \t]*){3,}$`)
-	mdBoldItalic  = regexp.MustCompile(`(\*\*|__)(.+?)(\*\*|__)`)
-	multiSpace    = regexp.MustCompile(`[ \t]+`)
-	multiNL       = regexp.MustCompile(`\n{3,}`)
+	// Limit ordered list markers to 1-2 digits so line-leading years like "2025. Next" stay intact.
+	mdBullet     = regexp.MustCompile(`(?m)^[ \t]*(?:[-*+]|\d{1,2}\.)[ \t]+`)
+	mdRule       = regexp.MustCompile(`(?m)^[ \t]*(?:[-*_][ \t]*){3,}$`)
+	mdBoldItalic = regexp.MustCompile(`(\*\*|__)(.+?)(\*\*|__)`)
+	multiSpace   = regexp.MustCompile(`[ \t]+`)
+	multiNL      = regexp.MustCompile(`\n{3,}`)
 
 	// structuralHeaderInline matches inline section intros such as
 	// "Part 1 NASA In March 2026..." and adds colon + ellipsis pause cues:
@@ -289,11 +294,10 @@ func splitChapterSegments(text string) []chapterSegment {
 // overlay, preserving inline [CHAPTER: <Title>] markers as chunk boundaries.
 func PreprocessWithOptions(text string, opts PreprocessOptions) []Chunk {
 	overlayRules, _ := compilePhoneticEntries(opts.Overlay)
-	text = ssmlTag.ReplaceAllString(text, " ")
-	text = html.UnescapeString(text)
 	text = strings.ReplaceAll(text, "\r\n", "\n")
 	text = strings.ReplaceAll(text, "\r", "\n")
 
+	// Extract chapter markers before stripping SSML so an angle-bracket span cannot swallow a marker.
 	segments := splitChapterSegments(text)
 	var all []Chunk
 	for _, seg := range segments {
@@ -305,8 +309,8 @@ func PreprocessWithOptions(text string, opts PreprocessOptions) []Chunk {
 		if len(segChunks) == 0 {
 			continue
 		}
-		if seg.title != "" {
-			segChunks[0].ChapterTitle = seg.title
+		if title := cleanChapterTitle(seg.title); title != "" {
+			segChunks[0].ChapterTitle = title
 			if len(all) > 0 {
 				all[len(all)-1].ParagraphBreak = true
 			}
@@ -319,7 +323,19 @@ func PreprocessWithOptions(text string, opts PreprocessOptions) []Chunk {
 	return all
 }
 
+func cleanChapterTitle(title string) string {
+	if title == "" {
+		return ""
+	}
+	title = ssmlTag.ReplaceAllString(title, " ")
+	title = html.UnescapeString(title)
+	return strings.TrimSpace(multiSpace.ReplaceAllString(title, " "))
+}
+
 func normalizeSegmentText(text string, overlayRules []phoneticRule) string {
+	// Strip SSML before unescaping HTML so literal &lt;speak&gt; entities stay spoken.
+	text = ssmlTag.ReplaceAllString(text, " ")
+	text = html.UnescapeString(text)
 	text = cleanMarkdown(text)
 	text = normalizeStructuralHeaders(text)
 	text = normalizeMidSentenceAbbreviations(text)

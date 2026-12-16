@@ -1,10 +1,12 @@
 package rss
 
 import (
+	"bytes"
 	"encoding/xml"
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/tvaroska/podcaster/internal/episode"
 )
@@ -397,5 +399,54 @@ func TestBuildZeroCreatedAtFallsBackToPublishedAt(t *testing.T) {
 	}
 	if strings.Contains(doc.Channel.Items[0].PubDate, "0001") {
 		t.Fatalf("pubDate leaked zero year: %q", doc.Channel.Items[0].PubDate)
+	}
+}
+
+func TestBuildTruncatesFallbackScript(t *testing.T) {
+	pub := time.Date(2026, 12, 16, 12, 0, 0, 0, time.UTC)
+	exactUnicode := strings.Repeat("é", maxFallbackDescriptionRunes)
+	longUnicode := strings.Repeat("é", maxFallbackDescriptionRunes+500)
+	explicitDesc := strings.Repeat("d", maxFallbackDescriptionRunes+500)
+
+	if got := FallbackExcerpt(exactUnicode); got != exactUnicode {
+		t.Fatalf("exact %d-rune string was altered (len=%d)", maxFallbackDescriptionRunes, utf8.RuneCountInString(got))
+	}
+	xmlb, err := Build(Channel{Title: "Show", Link: "https://podcast.example.com"}, []*episode.Episode{
+		{ID: "ep_long", Title: "Long", ScriptText: longUnicode, Status: episode.StatusReady, CreatedAt: pub.Add(2 * time.Minute)},
+		{ID: "ep_exact", Title: "Exact", ScriptText: exactUnicode, Status: episode.StatusReady, CreatedAt: pub.Add(time.Minute)},
+		{ID: "ep_desc", Title: "Desc", Description: explicitDesc, ScriptText: longUnicode, Status: episode.StatusReady, CreatedAt: pub},
+	}, Options{BaseURL: "https://podcast.example.com"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var parsed struct {
+		Channel struct {
+			Items []struct {
+				GUID        string `xml:"guid"`
+				Description string `xml:"description"`
+			} `xml:"item"`
+		} `xml:"channel"`
+	}
+	if err := xml.Unmarshal(xmlb, &parsed); err != nil {
+		t.Fatalf("xml.Unmarshal: %v", err)
+	}
+	if got := parsed.Channel.Items[0].Description; utf8.RuneCountInString(got) != 4000 || !strings.HasSuffix(got, "...") {
+		t.Fatalf("long fallback runes=%d, want 4000, suffix=%v", utf8.RuneCountInString(got), strings.HasSuffix(got, "..."))
+	}
+	if parsed.Channel.Items[1].Description != exactUnicode {
+		t.Fatalf("exact fallback altered")
+	}
+	if parsed.Channel.Items[2].Description != explicitDesc {
+		t.Fatalf("explicit description truncated unexpectedly: len=%d", len(parsed.Channel.Items[2].Description))
+	}
+
+	var streamed bytes.Buffer
+	if err := Write(&streamed, Channel{Title: "Show", Link: "https://podcast.example.com"}, []*episode.Episode{
+		{ID: "ep_long", Title: "Long", ScriptText: longUnicode, Status: episode.StatusReady, CreatedAt: pub},
+	}, ItemOptions{BaseURL: "https://podcast.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(streamed.String(), xml.Header+"<rss ") {
+		t.Fatalf("unexpected streamed prefix: %q", streamed.String()[:min(60, streamed.Len())])
 	}
 }

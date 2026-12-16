@@ -366,13 +366,13 @@ Returns the updated episode object (same payload shape as `GET /v1/episodes/{id}
 
 ### `GET /p/{id}/podcast.xml` (alias `GET /p/{id}/feed.xml`)
 
-That show's RSS. Only its `READY` episodes. Auth: that show's Basic or `?token=`.
+That show's RSS. Up to the 1,000 newest `READY` episodes (`HEAD` returns headers without rendering the body). Auth: that show's Basic or `?token=`.
 
 Enclosure URLs are `/p/{id}/audio/{episode_id}.mp3?token=...`. Channel cover `<itunes:image>` uses the show's custom `image_url` if set, otherwise `/p/{id}/cover.png`.
 
 ### `GET /podcast.xml` (alias `GET /feed.xml`)
 
-Default show RSS. Only episodes **without** a `podcast_id`. Auth: `FEED_USERNAME` / `FEED_PASSWORD` (Basic) or `?token=` (`FEED_TOKEN` or derived token).
+Default show RSS. Up to the 1,000 newest `READY` episodes **without** a `podcast_id` (`HEAD` returns headers without rendering the body). Auth: `FEED_USERNAME` / `FEED_PASSWORD` (Basic) or `?token=` (`FEED_TOKEN` or derived token).
 
 Notable channel tags:
 
@@ -383,7 +383,7 @@ Notable channel tags:
 Notable `<item>` tags:
 
 - `enclosure url length type`, `itunes:duration`, `guid`
-- `<description>`, `<itunes:summary>`, and `<content:encoded>`: All three render the same episode text: `description` (show notes) when set, falling back to `content` (`script_text`) or `title`, prefixed with `category: ` only when `description` is empty and `category` is non-empty, plus a plain-text `Chapters:` list when `chapters` are present (no raw script is appended when `description` is set).
+- `<description>`, `<itunes:summary>`, and `<content:encoded>`: All three render the same episode text: `description` (show notes) when set, falling back to `content` (`script_text`, truncated to 4,000 runes with `...` when longer; the full transcript stays available via MCP `podcast://.../transcript`) or `title`, prefixed with `category: ` only when `description` is empty and `category` is non-empty, plus a plain-text `Chapters:` list when `chapters` are present (no raw script is appended when `description` is set).
 - `<itunes:image href="..."/>`: Per-episode artwork when the episode has a custom `image_url`.
 - `<psc:chapters version="1.2">` (`xmlns:psc="http://podlove.org/simple-chapters"`): Inline Podlove Simple Chapters (`<psc:chapter start="HH:MM:SS" title="..." href="..." image="..."/>`) rendered when the episode has `chapters`.
 - `<podcast:chapters url="..." type="application/json+chapters"/>` (`xmlns:podcast="https://podcastindex.org/namespace/1.0"`): Points to `/episodes/{id}/chapters.json?token=...` (default feed) or `/p/{id}/episodes/{ep}/chapters.json?token=...` (per-user show) when the episode has `chapters`.

@@ -1,15 +1,51 @@
 package rss
 
 import (
+	"bytes"
 	"encoding/xml"
 	"fmt"
+	"io"
 	"net/url"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/tvaroska/podcaster/internal/episode"
 )
+
+// maxFallbackDescriptionRunes caps ScriptText excerpts when an episode lacks an explicit
+// Description, matching Apple Podcasts' itunes:summary limit.
+const maxFallbackDescriptionRunes = 4000
+
+// FallbackExcerpt trims s and caps it at maxFallbackDescriptionRunes runes
+// (ending with "..." when truncated) for feeds without an explicit description.
+func FallbackExcerpt(s string) string {
+	origLen := len(s)
+	s = strings.TrimSpace(s)
+	if len(s) <= maxFallbackDescriptionRunes {
+		if origLen > maxFallbackDescriptionRunes {
+			return strings.Clone(s)
+		}
+		return s
+	}
+	const ellipsis = "..."
+	cutIdx := -1
+	count := 0
+	for i := range s {
+		if count == maxFallbackDescriptionRunes-len(ellipsis) {
+			cutIdx = i
+		}
+		if count == maxFallbackDescriptionRunes {
+			return strings.TrimRightFunc(s[:cutIdx], unicode.IsSpace) + ellipsis
+		}
+		count++
+	}
+	if origLen > len(s) && origLen > maxFallbackDescriptionRunes*4 {
+		return strings.Clone(s)
+	}
+	return s
+}
 
 // Channel describes the podcast-level (show) metadata.
 type Channel struct {
@@ -41,34 +77,6 @@ type ItemOptions struct {
 
 // Options is an alias for ItemOptions.
 type Options = ItemOptions
-
-type rss struct {
-	XMLName xml.Name `xml:"rss"`
-	Version string   `xml:"version,attr"`
-	ITunes  string   `xml:"xmlns:itunes,attr"`
-	Atom    string   `xml:"xmlns:atom,attr"`
-	Content string   `xml:"xmlns:content,attr"`
-	PSC     string   `xml:"xmlns:psc,attr"`
-	Podcast string   `xml:"xmlns:podcast,attr"`
-	Channel channel  `xml:"channel"`
-}
-
-type channel struct {
-	Title         string     `xml:"title"`
-	Link          string     `xml:"link"`
-	Description   string     `xml:"description"`
-	Language      string     `xml:"language"`
-	LastBuildDate string     `xml:"lastBuildDate"`
-	AtomLink      atomLink   `xml:"atom:link"`
-	Author        string     `xml:"itunes:author"`
-	Summary       string     `xml:"itunes:summary"`
-	Explicit      string     `xml:"itunes:explicit"`
-	Block         string     `xml:"itunes:block"`
-	Category      itCategory `xml:"itunes:category"`
-	Image         itImage    `xml:"itunes:image"`
-	Owner         *itOwner   `xml:"itunes:owner,omitempty"`
-	Items         []item     `xml:"item"`
-}
 
 type atomLink struct {
 	Href string `xml:"href,attr"`
@@ -149,14 +157,34 @@ func requestTime(ep *episode.Episode) time.Time {
 
 // Build renders an RSS 2.0 + iTunes podcast feed. Only READY episodes are included.
 func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, error) {
+	var buf bytes.Buffer
+	if err := Write(&buf, ch, episodes, opt); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// Write streams an RSS 2.0 + iTunes podcast feed one READY item at a time.
+func Write(w io.Writer, ch Channel, episodes []*episode.Episode, opt ItemOptions) error {
 	// Parallel Cloud Run workers finish synthesis out of request order (shorter
 	// episodes beat earlier longer ones). Sort READY items and derive <pubDate>
 	// from request submission time (CreatedAt) so podcast apps preserve request
 	// order, while still advancing <lastBuildDate> on PublishedAt.
 	ready := make([]*episode.Episode, 0, len(episodes))
+	var latest time.Time
 	for _, ep := range episodes {
-		if ep != nil && ep.Status == episode.StatusReady {
-			ready = append(ready, ep)
+		if ep == nil || ep.Status != episode.StatusReady {
+			continue
+		}
+		ready = append(ready, ep)
+		buildAt := requestTime(ep)
+		if ep.PublishedAt != nil {
+			if p := ep.PublishedAt.UTC(); p.After(buildAt) {
+				buildAt = p
+			}
+		}
+		if buildAt.After(latest) {
+			latest = buildAt
 		}
 	}
 	slices.SortStableFunc(ready, func(a, b *episode.Episode) int {
@@ -169,22 +197,81 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 		}
 		return 0
 	})
+	if latest.IsZero() {
+		latest = time.Now().UTC()
+	}
 
-	items := make([]item, 0, len(ready))
-	var latest time.Time
+	explicit := boolStr(ch.Explicit)
+	lang := ch.Language
+	if lang == "" {
+		lang = "en-us"
+	}
+	selfURL := ch.FeedURL
+	if selfURL == "" {
+		selfURL = strings.TrimRight(ch.Link, "/") + "/podcast.xml"
+	}
+	if opt.Token != "" && selfURL != "" && !strings.Contains(selfURL, "token=") {
+		selfURL += "?token=" + url.QueryEscape(opt.Token)
+	}
+
+	if _, err := io.WriteString(w, xml.Header); err != nil {
+		return err
+	}
+	enc := xml.NewEncoder(w)
+	enc.Indent("", "  ")
+	rssStart := xml.StartElement{
+		Name: xml.Name{Local: "rss"},
+		Attr: []xml.Attr{
+			{Name: xml.Name{Local: "version"}, Value: "2.0"},
+			{Name: xml.Name{Local: "xmlns:itunes"}, Value: "http://www.itunes.com/dtds/podcast-1.0.dtd"},
+			{Name: xml.Name{Local: "xmlns:atom"}, Value: "http://www.w3.org/2005/Atom"},
+			{Name: xml.Name{Local: "xmlns:content"}, Value: "http://purl.org/rss/1.0/modules/content/"},
+			{Name: xml.Name{Local: "xmlns:psc"}, Value: "http://podlove.org/simple-chapters"},
+			{Name: xml.Name{Local: "xmlns:podcast"}, Value: "https://podcastindex.org/namespace/1.0"},
+		},
+	}
+	chStart := xml.StartElement{Name: xml.Name{Local: "channel"}}
+	if err := enc.EncodeToken(rssStart); err != nil {
+		return err
+	}
+	if err := enc.EncodeToken(chStart); err != nil {
+		return err
+	}
+	headerFields := []struct {
+		name string
+		val  any
+	}{
+		{"title", ch.Title},
+		{"link", ch.Link},
+		{"description", ch.Description},
+		{"language", lang},
+		{"lastBuildDate", latest.UTC().Format(time.RFC1123Z)},
+		{"atom:link", atomLink{Href: selfURL, Rel: "self", Type: "application/rss+xml"}},
+		{"itunes:author", ch.Author},
+		{"itunes:summary", ch.Description},
+		{"itunes:explicit", explicit},
+		{"itunes:block", "yes"},
+		{"itunes:category", itCategory{Text: ch.Category}},
+		{"itunes:image", itImage{Href: ch.ImageURL}},
+	}
+	for _, f := range headerFields {
+		if err := enc.EncodeElement(f.val, xml.StartElement{Name: xml.Name{Local: f.name}}); err != nil {
+			return err
+		}
+	}
+	if ch.OwnerEmail != "" {
+		owner := itOwner{Name: ch.Author, Email: ch.OwnerEmail}
+		if err := enc.EncodeElement(owner, xml.StartElement{Name: xml.Name{Local: "itunes:owner"}}); err != nil {
+			return err
+		}
+	}
+
+	base := strings.TrimRight(opt.BaseURL, "/")
+	itemStart := xml.StartElement{Name: xml.Name{Local: "item"}}
 	for _, ep := range ready {
 		// Derive pubDate from this episode alone so earlier episodes never shift
 		// when same-second siblings become READY on later feed fetches.
 		pub := requestTime(ep).Truncate(time.Second)
-		buildAt := requestTime(ep)
-		if ep.PublishedAt != nil {
-			if p := ep.PublishedAt.UTC(); p.After(buildAt) {
-				buildAt = p
-			}
-		}
-		if buildAt.After(latest) {
-			latest = buildAt
-		}
 		ct := ep.ContentType
 		if ct == "" {
 			ct = "audio/mpeg"
@@ -200,14 +287,13 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 		if audioPath == "" {
 			audioPath = "/audio"
 		}
-		base := strings.TrimRight(opt.BaseURL, "/")
 		encURL := base + strings.TrimRight(audioPath, "/") + "/" + ep.ID + "." + ext
 		if opt.Token != "" {
 			encURL += "?token=" + url.QueryEscape(opt.Token)
 		}
 		baseText := strings.TrimSpace(ep.Description)
 		if baseText == "" {
-			baseText = strings.TrimSpace(ep.ScriptText)
+			baseText = FallbackExcerpt(ep.ScriptText)
 		}
 		if baseText == "" {
 			baseText = ep.Title
@@ -267,7 +353,7 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 				Chapters: pscList,
 			}
 		}
-		items = append(items, item{
+		if err := enc.EncodeElement(item{
 			Title:          ep.Title,
 			Description:    desc,
 			Summary:        desc,
@@ -286,57 +372,17 @@ func Build(ch Channel, episodes []*episode.Episode, opt ItemOptions) ([]byte, er
 			Image:           itemImage,
 			PSCChapters:     psc,
 			PodcastChapters: podChap,
-		})
+		}, itemStart); err != nil {
+			return err
+		}
 	}
-	if latest.IsZero() {
-		latest = time.Now().UTC()
+	if err := enc.EncodeToken(chStart.End()); err != nil {
+		return err
 	}
-
-	explicit := boolStr(ch.Explicit)
-	lang := ch.Language
-	if lang == "" {
-		lang = "en-us"
+	if err := enc.EncodeToken(rssStart.End()); err != nil {
+		return err
 	}
-	selfURL := ch.FeedURL
-	if selfURL == "" {
-		selfURL = strings.TrimRight(ch.Link, "/") + "/podcast.xml"
-	}
-	if opt.Token != "" && selfURL != "" && !strings.Contains(selfURL, "token=") {
-		selfURL += "?token=" + url.QueryEscape(opt.Token)
-	}
-
-	doc := rss{
-		Version: "2.0",
-		ITunes:  "http://www.itunes.com/dtds/podcast-1.0.dtd",
-		Atom:    "http://www.w3.org/2005/Atom",
-		Content: "http://purl.org/rss/1.0/modules/content/",
-		PSC:     "http://podlove.org/simple-chapters",
-		Podcast: "https://podcastindex.org/namespace/1.0",
-		Channel: channel{
-			Title:         ch.Title,
-			Link:          ch.Link,
-			Description:   ch.Description,
-			Language:      lang,
-			LastBuildDate: latest.UTC().Format(time.RFC1123Z),
-			AtomLink:      atomLink{Href: selfURL, Rel: "self", Type: "application/rss+xml"},
-			Author:        ch.Author,
-			Summary:       ch.Description,
-			Explicit:      explicit,
-			Block:         "yes",
-			Category:      itCategory{Text: ch.Category},
-			Image:         itImage{Href: ch.ImageURL},
-			Items:         items,
-		},
-	}
-	if ch.OwnerEmail != "" {
-		doc.Channel.Owner = &itOwner{Name: ch.Author, Email: ch.OwnerEmail}
-	}
-
-	out, err := xml.MarshalIndent(doc, "", "  ")
-	if err != nil {
-		return nil, err
-	}
-	return append([]byte(xml.Header), out...), nil
+	return enc.Flush()
 }
 
 func boolStr(v bool) string {

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"cloud.google.com/go/firestore"
 	"google.golang.org/api/iterator"
@@ -127,11 +128,29 @@ func fromDoc(d fsDoc) *episode.Episode {
 	}
 }
 
+// validFirestoreDocID enforces Firestore's documented document-ID rules so malformed IDs
+// never fail with gRPC InvalidArgument/UTF-8 errors or cross into subcollection paths.
+func validFirestoreDocID(id string) bool {
+	if id == "" || id == "." || id == ".." || len(id) > 1500 || !utf8.ValidString(id) {
+		return false
+	}
+	if strings.ContainsRune(id, '/') {
+		return false
+	}
+	if len(id) >= 4 && strings.HasPrefix(id, "__") && strings.HasSuffix(id, "__") {
+		return false
+	}
+	return true
+}
+
 func (s *Firestore) col() *firestore.CollectionRef {
 	return s.client.Collection(firestoreCollection)
 }
 
 func (s *Firestore) Create(ctx context.Context, ep *episode.Episode) error {
+	if !validFirestoreDocID(ep.ID) {
+		return fmt.Errorf("invalid firestore document id")
+	}
 	_, err := s.col().Doc(ep.ID).Create(ctx, toDoc(ep))
 	if status.Code(err) == codes.AlreadyExists {
 		return ErrAlreadyExists
@@ -140,6 +159,9 @@ func (s *Firestore) Create(ctx context.Context, ep *episode.Episode) error {
 }
 
 func (s *Firestore) Get(ctx context.Context, id string) (*episode.Episode, error) {
+	if !validFirestoreDocID(id) {
+		return nil, ErrNotFound
+	}
 	snap, err := s.col().Doc(id).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
@@ -229,6 +251,9 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 }
 
 func (s *Firestore) Update(ctx context.Context, ep *episode.Episode) error {
+	if !validFirestoreDocID(ep.ID) {
+		return ErrNotFound
+	}
 	ref := s.col().Doc(ep.ID)
 	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(ref)
@@ -251,6 +276,9 @@ func (s *Firestore) Update(ctx context.Context, ep *episode.Episode) error {
 }
 
 func (s *Firestore) MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error) {
+	if !validFirestoreDocID(id) {
+		return nil, ErrNotFound
+	}
 	ref := s.col().Doc(id)
 	var out *episode.Episode
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
@@ -286,6 +314,9 @@ func (s *Firestore) MutateEpisode(ctx context.Context, id string, fn func(ep *ep
 }
 
 func (s *Firestore) CompareAndSwapStatus(ctx context.Context, id string, from, to episode.Status) (*episode.Episode, error) {
+	if !validFirestoreDocID(id) {
+		return nil, ErrNotFound
+	}
 	ref := s.col().Doc(id)
 	var out *episode.Episode
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
@@ -347,6 +378,9 @@ func (s *Firestore) podcasts() *firestore.CollectionRef {
 }
 
 func (s *Firestore) CreatePodcast(ctx context.Context, p *podcast.Podcast) error {
+	if !validFirestoreDocID(p.ID) {
+		return fmt.Errorf("invalid firestore document id")
+	}
 	_, err := s.podcasts().Doc(p.ID).Create(ctx, toPodcastDoc(p))
 	if status.Code(err) == codes.AlreadyExists {
 		return ErrAlreadyExists
@@ -355,6 +389,9 @@ func (s *Firestore) CreatePodcast(ctx context.Context, p *podcast.Podcast) error
 }
 
 func (s *Firestore) GetPodcast(ctx context.Context, id string) (*podcast.Podcast, error) {
+	if !validFirestoreDocID(id) {
+		return nil, ErrNotFound
+	}
 	snap, err := s.podcasts().Doc(id).Get(ctx)
 	if err != nil {
 		if status.Code(err) == codes.NotFound {
@@ -391,6 +428,9 @@ func (s *Firestore) ListPodcasts(ctx context.Context) ([]*podcast.Podcast, error
 }
 
 func (s *Firestore) UpdatePodcast(ctx context.Context, p *podcast.Podcast) error {
+	if !validFirestoreDocID(p.ID) {
+		return ErrNotFound
+	}
 	ref := s.podcasts().Doc(p.ID)
 	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
 		snap, err := tx.Get(ref)
@@ -413,6 +453,9 @@ func (s *Firestore) UpdatePodcast(ctx context.Context, p *podcast.Podcast) error
 }
 
 func (s *Firestore) MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error) {
+	if !validFirestoreDocID(id) {
+		return nil, ErrNotFound
+	}
 	ref := s.podcasts().Doc(id)
 	var out *podcast.Podcast
 	err := s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
