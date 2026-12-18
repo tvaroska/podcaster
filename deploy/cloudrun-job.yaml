@@ -3,16 +3,15 @@
 # gcloud run jobs deploy podcaster-worker \
 #   --image=$REGION-docker.pkg.dev/$PROJECT/podcaster/worker:latest \
 #   --region=$REGION \
-#   --service-account=podcaster-sa@$PROJECT.iam.gserviceaccount.com \
+#   --service-account=podcaster-worker-sa@$PROJECT.iam.gserviceaccount.com \
 #   --tasks=1 \
 #   --max-retries=1 \
 #   --task-timeout=30m \
 #   --cpu=2 \
 #   --memory=2Gi \
-#   --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET \
-#   --set-secrets=AGENT_API_KEY=agent-api-key:latest,FEED_USERNAME=feed-username:latest,FEED_PASSWORD=feed-password:latest
+#   --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET
 #
-# JOB_BACKEND=local is required on the worker (it never enqueues).
+# No Secret Manager secrets are needed on the worker (it never serves HTTP/RSS).
 # The control plane injects EPISODE_ID per execution via RunJob overrides.
 # KOKORO_* are already set in the worker image.
 apiVersion: run.googleapis.com/v1
@@ -27,7 +26,7 @@ spec:
         spec:
           maxRetries: 1
           timeoutSeconds: 1800
-          serviceAccountName: podcaster-sa
+          serviceAccountName: podcaster-worker-sa
           containers:
             - image: IMAGE
               env:

@@ -97,6 +97,10 @@ func (l *Local) Open(_ context.Context, key string) (Object, error) {
 		_ = f.Close()
 		return nil, err
 	}
+	if st.IsDir() {
+		_ = f.Close()
+		return nil, ErrNotFound
+	}
 	return &fileObject{
 		File: f,
 		meta: ObjectMeta{

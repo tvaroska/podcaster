@@ -8,6 +8,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // PiperEngine shells out to the Piper TTS binary, then encodes WAV → MP3.
@@ -28,15 +29,14 @@ func (p *PiperEngine) Synthesize(ctx context.Context, text, voiceID string) (*Re
 	model := p.Model
 	cfg := p.Config
 	if voiceID != "" && voiceID != p.DefaultVoice {
-		if strings.Contains(voiceID, "..") {
+		if strings.Contains(voiceID, "..") || strings.ContainsAny(voiceID, `/\`) {
 			return nil, fmt.Errorf("invalid voice_id %q", voiceID)
 		}
-		// Allow a voice_id to be an alternate model path or basename.
-		if strings.Contains(voiceID, "/") || strings.Contains(voiceID, string(os.PathSeparator)) || strings.HasSuffix(voiceID, ".onnx") {
-			model = voiceID
-		} else {
-			model = filepath.Join(filepath.Dir(p.Model), voiceID+".onnx")
+		base := voiceID
+		if !strings.HasSuffix(base, ".onnx") {
+			base += ".onnx"
 		}
+		model = filepath.Join(filepath.Dir(p.Model), base)
 		candidateCfg := model + ".json"
 		if p.Config != "" {
 			cfg = candidateCfg
@@ -106,6 +106,7 @@ func (p *PiperEngine) runPiper(ctx context.Context, text, model, cfg, wav string
 		args = append(args, "--config", cfg)
 	}
 	cmd := exec.CommandContext(ctx, p.Bin, args...)
+	cmd.WaitDelay = 200 * time.Millisecond
 	cmd.Stdin = strings.NewReader(text)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr

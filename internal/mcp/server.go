@@ -162,11 +162,11 @@ type CreatePodcastOutput struct {
 	Author       string `json:"author"`
 	ImageURL     string `json:"image_url,omitempty"`
 	Username     string `json:"username"`
-	Password     string `json:"password"`
-	Token        string `json:"token"`
+	Password     string `json:"password,omitempty"`
+	Token        string `json:"token,omitempty"`
 	SubmitKey    string `json:"submit_key,omitempty"`
 	FeedURL      string `json:"feed_url"`
-	SubscribeURL string `json:"subscribe_url"`
+	SubscribeURL string `json:"subscribe_url,omitempty"`
 	CreatedAt    string `json:"created_at"`
 	Message      string `json:"message,omitempty"`
 }
@@ -233,27 +233,30 @@ func toStatusOutput(ep *episode.Episode) GetStatusOutput {
 	return out
 }
 
-func toPodcastOutput(baseURL string, p *podcast.Podcast) CreatePodcastOutput {
+func toPodcastOutput(baseURL string, p *podcast.Podcast, includeSecrets bool) CreatePodcastOutput {
 	feed := baseURL + p.FeedPath()
-	subscribe := feed
-	if u, err := url.Parse(feed); err == nil {
-		u.User = url.UserPassword(p.Username, p.Password)
-		subscribe = u.String()
+	out := CreatePodcastOutput{
+		ID:          p.ID,
+		Title:       p.Title,
+		Description: p.Description,
+		Author:      p.Author,
+		ImageURL:    p.ImageURL,
+		Username:    p.Username,
+		FeedURL:     feed,
+		CreatedAt:   p.CreatedAt.UTC().Format(time.RFC3339),
 	}
-	return CreatePodcastOutput{
-		ID:           p.ID,
-		Title:        p.Title,
-		Description:  p.Description,
-		Author:       p.Author,
-		ImageURL:     p.ImageURL,
-		Username:     p.Username,
-		Password:     p.Password,
-		Token:        p.Token,
-		SubmitKey:    p.SubmitKey,
-		FeedURL:      feed,
-		SubscribeURL: subscribe,
-		CreatedAt:    p.CreatedAt.UTC().Format(time.RFC3339),
+	if includeSecrets {
+		subscribe := feed
+		if u, err := url.Parse(feed); err == nil {
+			u.User = url.UserPassword(p.Username, p.Password)
+			subscribe = u.String()
+		}
+		out.Password = p.Password
+		out.Token = p.Token
+		out.SubmitKey = p.SubmitKey
+		out.SubscribeURL = subscribe
 	}
+	return out
 }
 
 // NewServer builds a stateless-ready MCP 2026-07-28 server exposing podcast tools,
@@ -376,7 +379,7 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 			res, retErr := mapToolError(a, "mcp create_podcast", err, "", "podcast already exists", "failed to create podcast")
 			return res, CreatePodcastOutput{}, retErr
 		}
-		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
+		out := toPodcastOutput(a.Cfg.PublicBaseURL, p, true)
 		out.Message = "Show created. Subscribe with the username and password, then publish episodes with this podcast_id."
 		body, _ := json.Marshal(out)
 		return &mcpsdk.CallToolResult{
@@ -506,7 +509,7 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 		}
 		items := make([]CreatePodcastOutput, 0, len(list))
 		for _, p := range list {
-			items = append(items, toPodcastOutput(a.Cfg.PublicBaseURL, p))
+			items = append(items, toPodcastOutput(a.Cfg.PublicBaseURL, p, true))
 		}
 		out := ListPodcastsOutput{Podcasts: items}
 		body, _ := json.Marshal(out)
@@ -547,7 +550,7 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 			res, retErr := mapToolError(a, "mcp get_podcast", err, "podcast not found", "", "failed to load podcast")
 			return res, CreatePodcastOutput{}, retErr
 		}
-		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
+		out := toPodcastOutput(a.Cfg.PublicBaseURL, p, pr.Role == auth.RoleAdmin)
 		body, _ := json.Marshal(out)
 		return &mcpsdk.CallToolResult{
 			Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: string(body)}},
@@ -581,20 +584,21 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: not authorized to rotate credentials for this podcast"}},
 			}, CreatePodcastOutput{}, nil
 		}
+		if pr.Role != auth.RoleAdmin && (in.RotateSubmitKey || strings.TrimSpace(in.Password) != "" || strings.TrimSpace(in.Token) != "") {
+			return toolErrorResult("forbidden: admin key required to rotate submit_key or set custom listener credentials"), CreatePodcastOutput{}, nil
+		}
 		opts := podcast.RotateOptions{
+			RotateListener:  in.RotateListener,
 			RotateSubmitKey: in.RotateSubmitKey,
 			Password:        in.Password,
 			Token:           in.Token,
-		}
-		if in.RotateListener != nil {
-			opts.RotateListener = *in.RotateListener
 		}
 		p, err := a.RotatePodcastCredentials(ctx, id, opts)
 		if err != nil {
 			res, retErr := mapToolError(a, "mcp rotate_podcast_credentials", err, "podcast not found", "", "failed to rotate podcast credentials")
 			return res, CreatePodcastOutput{}, retErr
 		}
-		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
+		out := toPodcastOutput(a.Cfg.PublicBaseURL, p, pr.Role == auth.RoleAdmin)
 		out.Message = "Podcast credentials rotated."
 		body, _ := json.Marshal(out)
 		return &mcpsdk.CallToolResult{
@@ -639,7 +643,7 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 			res, retErr := mapToolError(a, "mcp update_podcast", err, "podcast not found", "", "failed to update podcast")
 			return res, CreatePodcastOutput{}, retErr
 		}
-		out := toPodcastOutput(a.Cfg.PublicBaseURL, p)
+		out := toPodcastOutput(a.Cfg.PublicBaseURL, p, pr.Role == auth.RoleAdmin)
 		out.Message = "Podcast metadata updated."
 		body, _ := json.Marshal(out)
 		return &mcpsdk.CallToolResult{

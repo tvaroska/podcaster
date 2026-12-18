@@ -178,6 +178,24 @@ func loadEnv() (*Config, error) {
 	if p.err != nil {
 		return nil, p.err
 	}
+	if c.KokoroSpeed <= 0 {
+		return nil, fmt.Errorf("KOKORO_SPEED must be > 0")
+	}
+	if c.KokoroThreads <= 0 {
+		return nil, fmt.Errorf("KOKORO_THREADS must be > 0")
+	}
+	if c.KokoroConcurrency <= 0 {
+		return nil, fmt.Errorf("KOKORO_CONCURRENCY must be > 0")
+	}
+	if c.MinContentLength <= 0 {
+		return nil, fmt.Errorf("MIN_CONTENT_LENGTH must be > 0")
+	}
+	if c.MaxContentLength <= 0 {
+		return nil, fmt.Errorf("MAX_CONTENT_LENGTH must be > 0")
+	}
+	if c.MaxTitleLength <= 0 {
+		return nil, fmt.Errorf("MAX_TITLE_LENGTH must be > 0")
+	}
 
 	if v := strings.TrimSpace(os.Getenv("VOICE_ALLOWLIST")); v != "" {
 		c.VoiceAllow = splitCSV(v)
@@ -225,12 +243,7 @@ func (c *Config) isCloudBackend() bool {
 	return c.StoreBackend == BackendFirestore || c.StorageBackend == BackendGCS || c.JobBackend == BackendCloudRun
 }
 
-func isLoopbackBaseURL(raw string) bool {
-	u, err := url.Parse(strings.TrimSpace(raw))
-	if err != nil {
-		return false
-	}
-	host := strings.ToLower(u.Hostname())
+func isLoopbackHost(host string) bool {
 	if host == "localhost" || strings.HasSuffix(host, ".localhost") {
 		return true
 	}
@@ -240,16 +253,26 @@ func isLoopbackBaseURL(raw string) bool {
 	return false
 }
 
-func (c *Config) validateCommon() error {
-	if c.AgentAPIKey == "" {
-		return fmt.Errorf("AGENT_API_KEY is required")
-	}
-	if c.FeedUsername == "" || c.FeedPassword == "" {
-		return fmt.Errorf("FEED_USERNAME and FEED_PASSWORD are required")
-	}
-	if c.PublicBaseURL == "" {
+func validatePublicBaseURL(raw string, rejectLoopback bool) error {
+	s := strings.TrimSpace(raw)
+	if s == "" {
 		return fmt.Errorf("PUBLIC_BASE_URL is required")
 	}
+	u, err := url.Parse(s)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil {
+		return fmt.Errorf("PUBLIC_BASE_URL must be a valid http:// or https:// URL with a host")
+	}
+	host := strings.ToLower(u.Hostname())
+	if ip := net.ParseIP(host); ip != nil && ip.IsUnspecified() {
+		return fmt.Errorf("PUBLIC_BASE_URL must not use an unspecified address (%s)", host)
+	}
+	if rejectLoopback && isLoopbackHost(host) {
+		return fmt.Errorf("PUBLIC_BASE_URL must not use localhost/loopback on cloud backends (set PUBLIC_BASE_URL or PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1)")
+	}
+	return nil
+}
+
+func (c *Config) validateBackends() error {
 	switch c.StoreBackend {
 	case BackendSQLite:
 		if c.SQLitePath == "" {
@@ -274,15 +297,6 @@ func (c *Config) validateCommon() error {
 	default:
 		return fmt.Errorf("unknown STORAGE_BACKEND %q (local|gcs)", c.StorageBackend)
 	}
-	switch c.JobBackend {
-	case BackendLocal, BackendNoop:
-	case BackendCloudRun:
-		if c.CloudRunJob == "" || c.GCPProject == "" {
-			return fmt.Errorf("CLOUD_RUN_JOB_NAME and GCP_PROJECT are required when JOB_BACKEND=cloudrun")
-		}
-	default:
-		return fmt.Errorf("unknown JOB_BACKEND %q (local|cloudrun|noop)", c.JobBackend)
-	}
 	switch c.TTSEngine {
 	case EngineKokoro, EnginePiper, EngineMock:
 	default:
@@ -294,18 +308,63 @@ func (c *Config) validateCommon() error {
 	if c.TTSEngine == EnginePiper && c.PiperModel == "" {
 		return fmt.Errorf("PIPER_MODEL is required when TTS_ENGINE=piper")
 	}
+	if c.WorkerTimeout < 0 {
+		return fmt.Errorf("WORKER_TIMEOUT must be >= 0")
+	}
+	if c.WorkerMaxRetries < 0 {
+		return fmt.Errorf("WORKER_MAX_RETRIES must be >= 0")
+	}
+	if c.ReconcileInterval < 0 {
+		return fmt.Errorf("RECONCILE_INTERVAL must be >= 0")
+	}
+	if c.ShutdownTimeout < 0 {
+		return fmt.Errorf("SHUTDOWN_TIMEOUT must be >= 0")
+	}
+	if c.KokoroThreads < 0 {
+		return fmt.Errorf("KOKORO_THREADS must be >= 0")
+	}
+	if c.KokoroConcurrency < 0 {
+		return fmt.Errorf("KOKORO_CONCURRENCY must be >= 0")
+	}
+	if c.KokoroSpeed < 0 || math.IsNaN(c.KokoroSpeed) || math.IsInf(c.KokoroSpeed, 0) {
+		return fmt.Errorf("KOKORO_SPEED must be a non-negative finite number")
+	}
+	if c.MinContentLength < 0 || c.MaxContentLength < 0 || c.MaxTitleLength < 0 {
+		return fmt.Errorf("content and title length limits must be >= 0")
+	}
+	if c.MinContentLength > 0 && c.MaxContentLength > 0 && c.MinContentLength > c.MaxContentLength {
+		return fmt.Errorf("MIN_CONTENT_LENGTH (%d) must be <= MAX_CONTENT_LENGTH (%d)", c.MinContentLength, c.MaxContentLength)
+	}
 	return nil
 }
 
 // Validate checks required production settings for the control-plane server.
 func (c *Config) Validate() error {
-	if err := c.validateCommon(); err != nil {
+	if c.AgentAPIKey == "" {
+		return fmt.Errorf("AGENT_API_KEY is required")
+	}
+	if c.AdminAPIKey != "" && c.AdminAPIKey == c.AgentAPIKey {
+		return fmt.Errorf("ADMIN_API_KEY must differ from AGENT_API_KEY")
+	}
+	if c.FeedUsername == "" || c.FeedPassword == "" {
+		return fmt.Errorf("FEED_USERNAME and FEED_PASSWORD are required")
+	}
+	if err := validatePublicBaseURL(c.PublicBaseURL, c.isCloudBackend() && !c.AllowCloudDevDefaults); err != nil {
+		return err
+	}
+	switch c.JobBackend {
+	case BackendLocal, BackendNoop:
+	case BackendCloudRun:
+		if c.CloudRunJob == "" || c.GCPProject == "" {
+			return fmt.Errorf("CLOUD_RUN_JOB_NAME and GCP_PROJECT are required when JOB_BACKEND=cloudrun")
+		}
+	default:
+		return fmt.Errorf("unknown JOB_BACKEND %q (local|cloudrun|noop)", c.JobBackend)
+	}
+	if err := c.validateBackends(); err != nil {
 		return err
 	}
 	if c.isCloudBackend() && !c.AllowCloudDevDefaults {
-		if isLoopbackBaseURL(c.PublicBaseURL) {
-			return fmt.Errorf("PUBLIC_BASE_URL must not use localhost/loopback on cloud backends (set PUBLIC_BASE_URL or PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1)")
-		}
 		if c.JobBackend == BackendLocal {
 			return fmt.Errorf("JOB_BACKEND=local is not allowed on cloud backends (set JOB_BACKEND=cloudrun|noop or PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1)")
 		}
@@ -317,8 +376,10 @@ func (c *Config) Validate() error {
 }
 
 // ValidateWorker checks required production settings for cmd/worker.
+// The worker never serves HTTP routes or dispatches jobs, so API/feed secrets,
+// PUBLIC_BASE_URL, and JOB_BACKEND are not required.
 func (c *Config) ValidateWorker() error {
-	if err := c.validateCommon(); err != nil {
+	if err := c.validateBackends(); err != nil {
 		return err
 	}
 	if (c.StoreBackend == BackendFirestore || c.StorageBackend == BackendGCS) && !c.AllowCloudDevDefaults {

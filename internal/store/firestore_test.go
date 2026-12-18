@@ -37,6 +37,7 @@ func TestFirestoreDocConversionAndUTC(t *testing.T) {
 		FileSizeBytes:   680000,
 		ContentType:     "audio/mpeg",
 		ErrorMessage:    "",
+		DispatchCount:   2,
 		CreatedAt:       created,
 		PublishedAt:     &published,
 	}
@@ -64,7 +65,7 @@ func TestFirestoreDocConversionAndUTC(t *testing.T) {
 		roundTrip.ScriptText != ep.ScriptText || roundTrip.Category != ep.Category || roundTrip.VoiceID != ep.VoiceID ||
 		roundTrip.Status != ep.Status || roundTrip.AudioURI != ep.AudioURI ||
 		roundTrip.DurationSeconds != ep.DurationSeconds || roundTrip.FileSizeBytes != ep.FileSizeBytes ||
-		roundTrip.ContentType != ep.ContentType {
+		roundTrip.ContentType != ep.ContentType || roundTrip.DispatchCount != ep.DispatchCount {
 		t.Fatalf("roundTrip mismatch: %+v", roundTrip)
 	}
 	if roundTrip.CreatedAt.Location() != time.UTC {
@@ -170,6 +171,111 @@ func TestFirestoreIndexesMatchQueries(t *testing.T) {
 	for _, want := range required {
 		if !got[want] {
 			t.Fatalf("deploy/firestore.indexes.json missing required composite index %q (have %v)", want, got)
+		}
+	}
+}
+
+func TestBootstrapIndexesMatchJSON(t *testing.T) {
+	rawJSON, err := os.ReadFile(filepath.Join("..", "..", "deploy", "firestore.indexes.json"))
+	if err != nil {
+		t.Fatalf("read deploy/firestore.indexes.json: %v", err)
+	}
+	var doc struct {
+		Indexes []struct {
+			CollectionGroup string `json:"collectionGroup"`
+			QueryScope      string `json:"queryScope"`
+			Fields          []struct {
+				FieldPath string `json:"fieldPath"`
+				Order     string `json:"order"`
+			} `json:"fields"`
+		} `json:"indexes"`
+	}
+	if err := json.Unmarshal(rawJSON, &doc); err != nil {
+		t.Fatalf("parse firestore.indexes.json: %v", err)
+	}
+	jsonIndexes := make(map[string]int, len(doc.Indexes))
+	for _, idx := range doc.Indexes {
+		parts := make([]string, 0, len(idx.Fields))
+		for _, f := range idx.Fields {
+			parts = append(parts, f.FieldPath+":"+f.Order)
+		}
+		key := idx.CollectionGroup + "|" + idx.QueryScope + "|" + strings.Join(parts, ",")
+		jsonIndexes[key]++
+	}
+
+	rawScript, err := os.ReadFile(filepath.Join("..", "..", "deploy", "bootstrap-gcp.sh"))
+	if err != nil {
+		t.Fatalf("read deploy/bootstrap-gcp.sh: %v", err)
+	}
+	// Join shell line continuations so multi-line ensure_index calls parse as single lines.
+	joined := strings.ReplaceAll(string(rawScript), "\\\n", " ")
+
+	var colGroup, queryScope string
+	scriptIndexes := map[string]int{}
+	for _, rawLine := range strings.Split(joined, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if strings.Contains(line, "gcloud firestore indexes composite create") {
+			for _, tok := range strings.Fields(line) {
+				if v, ok := strings.CutPrefix(tok, "--collection-group="); ok {
+					colGroup = strings.Trim(v, `"'`)
+				}
+				if v, ok := strings.CutPrefix(tok, "--query-scope="); ok {
+					queryScope = strings.Trim(v, `"'`)
+				}
+			}
+			continue
+		}
+		if !strings.HasPrefix(line, "ensure_index ") {
+			continue
+		}
+		var parts []string
+		for _, tok := range strings.Fields(line)[1:] {
+			cfg, ok := strings.CutPrefix(tok, "--field-config=")
+			if !ok {
+				t.Fatalf("unexpected token %q in bootstrap ensure_index call: %s", tok, line)
+			}
+			var fieldPath, order string
+			for _, kv := range strings.Split(cfg, ",") {
+				k, v, found := strings.Cut(kv, "=")
+				if !found {
+					t.Fatalf("malformed --field-config %q in bootstrap-gcp.sh", cfg)
+				}
+				switch k {
+				case "field-path":
+					fieldPath = v
+				case "order":
+					order = v
+				default:
+					t.Fatalf("unexpected --field-config key %q in bootstrap-gcp.sh", k)
+				}
+			}
+			if fieldPath == "" || order == "" {
+				t.Fatalf("incomplete --field-config %q in bootstrap-gcp.sh", cfg)
+			}
+			parts = append(parts, fieldPath+":"+order)
+		}
+		if len(parts) == 0 {
+			t.Fatalf("ensure_index call with no --field-config flags: %s", line)
+		}
+		key := colGroup + "|" + queryScope + "|" + strings.Join(parts, ",")
+		scriptIndexes[key]++
+	}
+
+	if colGroup == "" || queryScope == "" {
+		t.Fatalf("failed to parse collection-group (%q) or query-scope (%q) from deploy/bootstrap-gcp.sh", colGroup, queryScope)
+	}
+	if len(scriptIndexes) == 0 {
+		t.Fatal("found no ensure_index invocations in deploy/bootstrap-gcp.sh")
+	}
+	if len(scriptIndexes) != len(jsonIndexes) {
+		t.Fatalf("index count mismatch: bootstrap-gcp.sh has %v, firestore.indexes.json has %v", scriptIndexes, jsonIndexes)
+	}
+	for k, wantCount := range jsonIndexes {
+		if scriptIndexes[k] != wantCount {
+			t.Fatalf("index %q mismatch: bootstrap-gcp.sh count=%d, firestore.indexes.json count=%d", k, scriptIndexes[k], wantCount)
 		}
 	}
 }

@@ -2,6 +2,7 @@ package storage
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	gcs "cloud.google.com/go/storage"
 	"google.golang.org/api/option"
@@ -136,5 +138,77 @@ func TestGCSPutCancelsUploadOnReadError(t *testing.T) {
 	}
 	if committed.Load() {
 		t.Fatal("GCS upload committed truncated bytes after reader error")
+	}
+}
+
+func TestGCSSignedURLUsesV4AndHonorsCancelledContext(t *testing.T) {
+	now := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
+	opts := buildSignedURLOptions(SignedURLOptions{Expiry: 5 * time.Minute, Method: "HEAD"}, now)
+	if opts.Scheme != gcs.SigningSchemeV4 {
+		t.Fatalf("expected SigningSchemeV4, got %v", opts.Scheme)
+	}
+	if opts.Method != "HEAD" {
+		t.Fatalf("expected HEAD, got %q", opts.Method)
+	}
+	if !opts.Expires.Equal(now.Add(5 * time.Minute)) {
+		t.Fatalf("expected expiry %v, got %v", now.Add(5*time.Minute), opts.Expires)
+	}
+
+	def := buildSignedURLOptions(SignedURLOptions{}, now)
+	if def.Scheme != gcs.SigningSchemeV4 || def.Method != "GET" || !def.Expires.Equal(now.Add(15*time.Minute)) {
+		t.Fatalf("unexpected default signed URL options: %+v", def)
+	}
+
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	s := &GCS{bucket: "test-bucket"}
+	if _, err := s.SignedURL(ctx, "audio/ep_1.mp3", SignedURLOptions{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled, got %v", err)
+	}
+}
+
+func TestGCSObjectReadAtOrPastEOFSkipsRangeReader(t *testing.T) {
+	var rangeReads atomic.Int32
+	store := newTestGCS(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("alt") == "media" {
+			rangeReads.Add(1)
+			http.Error(w, "unexpected range read", http.StatusRequestedRangeNotSatisfiable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"name":"audio/ep_eof.mp3","bucket":"test-bucket","size":"12","contentType":"audio/mpeg"}`))
+	})
+
+	obj, err := store.Open(t.Context(), "audio/ep_eof.mp3")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer obj.Close()
+
+	pos, err := obj.Seek(0, io.SeekEnd)
+	if err != nil || pos != 12 {
+		t.Fatalf("Seek(0, SeekEnd) = (%d, %v), want (12, nil)", pos, err)
+	}
+	buf := make([]byte, 16)
+	n, err := obj.Read(buf)
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read at EOF = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if got := rangeReads.Load(); got != 0 {
+		t.Fatalf("expected 0 range reads at EOF, got %d", got)
+	}
+
+	// Past EOF should also short-circuit to io.EOF without hitting GCS.
+	pos, err = obj.Seek(100, io.SeekStart)
+	if err != nil || pos != 100 {
+		t.Fatalf("Seek(100, SeekStart) = (%d, %v), want (100, nil)", pos, err)
+	}
+	n, err = obj.Read(buf)
+	if n != 0 || !errors.Is(err, io.EOF) {
+		t.Fatalf("Read past EOF = (%d, %v), want (0, io.EOF)", n, err)
+	}
+	if got := rangeReads.Load(); got != 0 {
+		t.Fatalf("expected 0 range reads past EOF, got %d", got)
 	}
 }

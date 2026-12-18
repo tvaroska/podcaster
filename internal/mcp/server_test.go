@@ -506,12 +506,22 @@ func TestMCPPrincipalScoping(t *testing.T) {
 		t.Fatalf("expected IsError when alice lists podcasts, got %+v", res)
 	}
 
-	// Can get_podcast and rotate_podcast_credentials for alice, but not bob
-	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
+	// Can get_podcast and rotate_podcast_credentials for alice (with secrets redacted), but not bob
+	aliceGetRes, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "get_podcast",
 		Arguments: map[string]any{"id": "alice"},
-	}); err != nil || res.IsError {
-		t.Fatalf("expected alice to get_podcast alice, got err=%v res=%+v", err, res)
+	})
+	if err != nil || aliceGetRes.IsError {
+		t.Fatalf("expected alice to get_podcast alice, got err=%v res=%+v", err, aliceGetRes)
+	}
+	var aliceGetOut map[string]any
+	if err := json.Unmarshal([]byte(aliceGetRes.Content[0].(*mcpsdk.TextContent).Text), &aliceGetOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := aliceGetOut[secretField]; leaked {
+			t.Fatalf("MCP get_podcast leaked %q to RolePodcastSubmitter: %+v", secretField, aliceGetOut)
+		}
 	}
 	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "get_podcast",
@@ -519,11 +529,35 @@ func TestMCPPrincipalScoping(t *testing.T) {
 	}); err != nil || !res.IsError {
 		t.Fatalf("expected IsError when alice gets bob, got %+v", res)
 	}
-	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
+	// RolePodcastSubmitter cannot rotate submit_key or set custom password/token, and explicit rotate_listener=false fails.
+	for _, args := range []map[string]any{
+		{"id": "alice", "rotate_submit_key": true},
+		{"id": "alice", "password": "custom-password-1"},
+		{"id": "alice", "token": "custom-token-1234"},
+		{"id": "alice", "rotate_listener": false},
+	} {
+		if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
+			Name:      "rotate_podcast_credentials",
+			Arguments: args,
+		}); err != nil || !res.IsError {
+			t.Fatalf("expected IsError for rotate_podcast_credentials args %v, got err=%v res=%+v", args, err, res)
+		}
+	}
+	aliceRotRes, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "rotate_podcast_credentials",
 		Arguments: map[string]any{"id": "alice"},
-	}); err != nil || res.IsError {
-		t.Fatalf("expected alice to rotate alice credentials, got err=%v res=%+v", err, res)
+	})
+	if err != nil || aliceRotRes.IsError {
+		t.Fatalf("expected alice to rotate alice credentials, got err=%v res=%+v", err, aliceRotRes)
+	}
+	var aliceRotOut map[string]any
+	if err := json.Unmarshal([]byte(aliceRotRes.Content[0].(*mcpsdk.TextContent).Text), &aliceRotOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := aliceRotOut[secretField]; leaked {
+			t.Fatalf("MCP rotate_podcast_credentials leaked %q to RolePodcastSubmitter: %+v", secretField, aliceRotOut)
+		}
 	}
 	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "rotate_podcast_credentials",
@@ -531,11 +565,21 @@ func TestMCPPrincipalScoping(t *testing.T) {
 	}); err != nil || !res.IsError {
 		t.Fatalf("expected IsError when alice rotates bob credentials, got %+v", res)
 	}
-	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
+	aliceUpdRes, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "update_podcast",
 		Arguments: map[string]any{"id": "alice", "title": "Alice Updated"},
-	}); err != nil || res.IsError {
-		t.Fatalf("expected alice to update_podcast alice, got err=%v res=%+v", err, res)
+	})
+	if err != nil || aliceUpdRes.IsError {
+		t.Fatalf("expected alice to update_podcast alice, got err=%v res=%+v", err, aliceUpdRes)
+	}
+	var aliceUpdOut map[string]any
+	if err := json.Unmarshal([]byte(aliceUpdRes.Content[0].(*mcpsdk.TextContent).Text), &aliceUpdOut); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := aliceUpdOut[secretField]; leaked {
+			t.Fatalf("MCP update_podcast leaked %q to RolePodcastSubmitter: %+v", secretField, aliceUpdOut)
+		}
 	}
 	if res, err := aliceSession.CallTool(ctx, &mcpsdk.CallToolParams{
 		Name:      "update_podcast",

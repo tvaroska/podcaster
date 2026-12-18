@@ -40,8 +40,9 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 				{StartSeconds: 0, Title: "Intro", URL: "https://example.com/intro"},
 				{StartSeconds: 14.5, Title: "Deep Dive", ImageURL: "https://example.com/dd.png"},
 			},
-			Status:    episode.StatusPending,
-			CreatedAt: created,
+			Status:        episode.StatusPending,
+			DispatchCount: 1,
+			CreatedAt:     created,
 		}
 		if err := s.Create(ctx, ep); err != nil {
 			t.Fatalf("Create: %v", err)
@@ -56,7 +57,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		}
 		if got.Title != ep.Title || got.PodcastID != "alice" || got.Description != "Initial notes" ||
 			got.ImageURL != ep.ImageURL || len(got.Chapters) != 2 || got.Chapters[1].StartSeconds != 14.5 ||
-			!got.CreatedAt.Equal(created) || got.PublishedAt != nil {
+			got.DispatchCount != 1 || !got.CreatedAt.Equal(created) || got.PublishedAt != nil {
 			t.Fatalf("Get mismatch: %+v", got)
 		}
 		if _, err := s.Get(ctx, "ep_nonexistent"); !errors.Is(err, ErrNotFound) {
@@ -74,6 +75,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		updated.FileSizeBytes = 678900
 		updated.ContentType = "audio/mpeg"
 		updated.Chapters = []episode.Chapter{{StartSeconds: 0, Title: "Only Chapter"}}
+		updated.DispatchCount = 2
 		updated.CreatedAt = time.Time{} // must not clobber stored CreatedAt
 		updated.PublishedAt = &pub
 		if err := s.Update(ctx, &updated); err != nil {
@@ -85,7 +87,7 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("Get after Update: %v", err)
 		}
 		if after.Title != "Contract Episode v2" || after.Status != episode.StatusReady ||
-			after.AudioURI != "audio/ep_contract_1.mp3" || len(after.Chapters) != 1 ||
+			after.AudioURI != "audio/ep_contract_1.mp3" || len(after.Chapters) != 1 || after.DispatchCount != 2 ||
 			!after.CreatedAt.Equal(created) || after.PublishedAt == nil || !after.PublishedAt.Equal(pub) {
 			t.Fatalf("after Update mismatch: %+v", after)
 		}
@@ -154,13 +156,14 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		mut, err := s.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
 			cur.Status = episode.StatusFailed
 			cur.ErrorMessage = episode.CancelledErrorPrefix + " stopped"
+			cur.DispatchCount = 3
 			cur.CreatedAt = time.Time{} // must be preserved
 			return nil
 		})
 		if err != nil {
 			t.Fatalf("MutateEpisode commit: %v", err)
 		}
-		if mut.Status != episode.StatusFailed || !episode.IsCancelledMessage(mut.ErrorMessage) || !mut.CreatedAt.Equal(created) {
+		if mut.Status != episode.StatusFailed || !episode.IsCancelledMessage(mut.ErrorMessage) || mut.DispatchCount != 3 || !mut.CreatedAt.Equal(created) {
 			t.Fatalf("MutateEpisode result mismatch: %+v", mut)
 		}
 

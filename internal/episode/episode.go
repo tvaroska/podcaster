@@ -38,6 +38,7 @@ type Episode struct {
 	FileSizeBytes   int64      `json:"file_size_bytes,omitempty"`
 	ContentType     string     `json:"content_type,omitempty"`
 	ErrorMessage    string     `json:"error_message,omitempty"`
+	DispatchCount   int        `json:"dispatch_count,omitempty"`
 	CreatedAt       time.Time  `json:"created_at"`
 	ClaimedAt       *time.Time `json:"claimed_at,omitempty"`
 	PublishedAt     *time.Time `json:"published_at,omitempty"`

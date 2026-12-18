@@ -106,8 +106,7 @@ func (s *GCS) Close() error {
 	return s.client.Close()
 }
 
-// SignedURL generates a direct, expiring download URL using GCS credentials.
-func (s *GCS) SignedURL(ctx context.Context, key string, opts SignedURLOptions) (string, error) {
+func buildSignedURLOptions(opts SignedURLOptions, now time.Time) *gcs.SignedURLOptions {
 	expiry := opts.Expiry
 	if expiry <= 0 {
 		expiry = 15 * time.Minute
@@ -116,10 +115,19 @@ func (s *GCS) SignedURL(ctx context.Context, key string, opts SignedURLOptions) 
 	if method == "" {
 		method = "GET"
 	}
-	return s.client.Bucket(s.bucket).SignedURL(key, &gcs.SignedURLOptions{
+	return &gcs.SignedURLOptions{
+		Scheme:  gcs.SigningSchemeV4,
 		Method:  method,
-		Expires: time.Now().Add(expiry),
-	})
+		Expires: now.Add(expiry),
+	}
+}
+
+// SignedURL generates a direct, expiring V4 download URL using GCS credentials.
+func (s *GCS) SignedURL(ctx context.Context, key string, opts SignedURLOptions) (string, error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	return s.client.Bucket(s.bucket).SignedURL(key, buildSignedURLOptions(opts, time.Now()))
 }
 
 // gcsObject implements Object so http.ServeContent can Seek and issue Range reads.
@@ -134,6 +142,9 @@ type gcsObject struct {
 func (o *gcsObject) Stat() ObjectMeta { return o.meta }
 
 func (o *gcsObject) Read(p []byte) (int, error) {
+	if o.offset >= o.meta.Size {
+		return 0, io.EOF
+	}
 	if o.r == nil {
 		r, err := o.handle.NewRangeReader(o.ctx, o.offset, -1)
 		if err != nil {

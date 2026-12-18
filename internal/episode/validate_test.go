@@ -169,6 +169,15 @@ func TestValidateCreate(t *testing.T) {
 		if err := ValidateCreate(badChapURL, Limits{}, nil); err == nil {
 			t.Fatal("expected error for non-http chapter url")
 		}
+
+		tooManyChaps := ok
+		tooManyChaps.Chapters = make([]Chapter, DefaultMaxChapters+1)
+		for i := range tooManyChaps.Chapters {
+			tooManyChaps.Chapters[i] = Chapter{StartSeconds: float64(i), Title: "Ch"}
+		}
+		if err := ValidateCreate(tooManyChaps, Limits{}, nil); err == nil {
+			t.Fatal("expected error for > DefaultMaxChapters chapters")
+		}
 	})
 }
 
@@ -209,6 +218,13 @@ func TestValidateUpdate(t *testing.T) {
 	if err := ValidateUpdate(UpdateInput{Chapters: &badChaps}, Limits{}); !errors.As(err, &verr) || verr.Field != "chapters" {
 		t.Fatalf("expected chapters ValidationError, got %v", err)
 	}
+	tooMany := make([]Chapter, DefaultMaxChapters+1)
+	for i := range tooMany {
+		tooMany[i] = Chapter{StartSeconds: float64(i), Title: "Ch"}
+	}
+	if err := ValidateUpdate(UpdateInput{Chapters: &tooMany}, Limits{}); !errors.As(err, &verr) || verr.Field != "chapters" {
+		t.Fatalf("expected chapters ValidationError for > DefaultMaxChapters on update, got %v", err)
+	}
 }
 
 func TestCoverPath(t *testing.T) {
@@ -229,5 +245,28 @@ func TestNewID(t *testing.T) {
 	}
 	if !strings.HasPrefix(a, "ep_") || len(a) != 19 {
 		t.Fatalf("unexpected id format: %q", a)
+	}
+}
+
+func TestDecodeAndValidateReturnsSingleDecodedCover(t *testing.T) {
+	uri := samplePNGDataURI(t)
+	data, ct, err := DecodeAndValidateCreate(CreateInput{
+		Title:    "With Cover",
+		Content:  "Good morning. Single-pass cover decode verification.",
+		ImageURL: uri,
+	}, Limits{}, nil)
+	if err != nil {
+		t.Fatalf("DecodeAndValidateCreate: %v", err)
+	}
+	if ct != "image/png" || len(data) == 0 {
+		t.Fatalf("expected decoded PNG bytes, got ct=%q len=%d", ct, len(data))
+	}
+
+	updData, updCT, err := DecodeAndValidateUpdate(UpdateInput{ImageURL: &uri}, Limits{})
+	if err != nil {
+		t.Fatalf("DecodeAndValidateUpdate: %v", err)
+	}
+	if updCT != "image/png" || !bytes.Equal(updData, data) {
+		t.Fatalf("update decoded bytes mismatch: ct=%q len=%d", updCT, len(updData))
 	}
 }

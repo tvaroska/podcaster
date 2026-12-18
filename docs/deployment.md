@@ -54,7 +54,7 @@ set -a && source .env && set +a
 | `PIPER_MODEL` | — | Path to `.onnx` (required when `TTS_ENGINE=piper`) |
 | `PIPER_CONFIG` | — | Optional `.onnx.json` |
 | `FFMPEG_BIN` | `ffmpeg` | ffmpeg for MP3 encode + duration probe |
-| `TTS_PHONETICS_FILE` | — | Optional JSON pronunciation overlay (`{"term":"spoken"}` or `[{"term":"...","spoken":"...","case_insensitive":true}]`) merged over the compiled ML/AI & systems lexicon |
+| `TTS_PHONETICS_FILE` | — | Optional JSON pronunciation overlay (`{"Term":"Spoken"}`, `{"overrides":[{"term":"...","pattern":"...","replacement":"...","regex":false,"case_sensitive":false}]}`, `{"rules":[...]}`, or a top-level array of those entries; unknown fields and empty replacements fail fast) merged over the compiled ML/AI & systems lexicon |
 | `DEFAULT_VOICE` | `af_heart` | Stored when the request omits `voice_id` |
 | `VOICE_ALLOWLIST` | empty | Comma-separated allowed `voice_id`s (e.g. `af_heart,af_bella,am_adam,am_fenrir,am_michael,bf_emma,bm_george`). Set this in production. |
 | `PODCAST_TITLE` | `Private Agent Briefing` | Default-show RSS title |
@@ -122,6 +122,7 @@ export PROJECT=your-gcp-project          # must already exist
 export REGION=us-central1
 export BUCKET=podcaster-$PROJECT         # GCS names are global; change if taken
 export SA=podcaster-sa@$PROJECT.iam.gserviceaccount.com
+export WORKER_SA=podcaster-worker-sa@$PROJECT.iam.gserviceaccount.com
 export IMAGE_BASE=$REGION-docker.pkg.dev/$PROJECT/podcaster
 
 gcloud config set project $PROJECT
@@ -160,17 +161,21 @@ gcloud firestore indexes composite list --project=$PROJECT --database='(default)
 
 **Bucket** `gs://$BUCKET` with uniform access and the lifecycle in `deploy/gcs-lifecycle.json` (audio → Nearline after 90 days).
 
-**Runtime SA** `podcaster-sa` with:
+**Runtime SAs** — separated by blast radius:
+
+- **Control plane** (`podcaster-sa`):
 
 | Role | Why |
 | --- | --- |
 | `roles/datastore.user` | Firestore read/write (`episodes` + `podcasts`) |
-| `roles/storage.objectAdmin` on the bucket | Put/Get MP3s |
+| `roles/storage.objectAdmin` on the bucket | Put/Get covers and proxy MP3s |
 | `roles/run.jobsExecutorWithOverrides` | Server calls `jobs.run` **with env overrides** (`EPISODE_ID`). Plain `run.invoker` / `jobsExecutor` is not enough. Do **not** use `roles/run.developer` (that can mutate job specs). |
-| `roles/iam.serviceAccountUser` on **itself** | Required to execute a Job that runs as this SA |
+| `roles/iam.serviceAccountUser` on `podcaster-worker-sa` | Required to execute a Job that runs as the worker SA |
 | `roles/iam.serviceAccountTokenCreator` on **itself** | IAM `signBlob` for GCS signed URLs (no JSON key on Cloud Run) |
-| `roles/secretmanager.secretAccessor` | Mount secrets as env |
+| `roles/secretmanager.secretAccessor` | Mount server secrets as env |
 | `roles/logging.logWriter` | JSON logs |
+
+- **Worker** (`podcaster-worker-sa`): `roles/datastore.user`, `roles/storage.objectAdmin` on the bucket, and `roles/logging.logWriter` only (no Secret Manager access, no Run Jobs execution, no `signBlob`).
 
 **Cloud Build identities** (this is what a first `gcloud builds submit` 403s on if skipped):
 
@@ -194,7 +199,7 @@ gcloud secrets versions access latest --secret=feed-username --project=$PROJECT
 gcloud secrets versions access latest --secret=feed-password --project=$PROJECT
 ```
 
-The worker binary validates its configuration via `config.FromEnvWorker()` / `ValidateWorker()` (it still checks non-empty `AGENT_API_KEY` + feed creds, and rejects `TTS_ENGINE=mock` on Firestore/GCS unless `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1`, while allowing `JOB_BACKEND=local` and omitting `PUBLIC_BASE_URL`). Mount the same secrets on the Job.
+The worker binary validates its configuration via `config.FromEnvWorker()` / `ValidateWorker()`. It requires only its store, storage, and TTS backend settings (no `AGENT_API_KEY`, `FEED_*`, `PUBLIC_BASE_URL`, or `JOB_BACKEND`), and rejects `TTS_ENGINE=mock` on Firestore or GCS unless `PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS=1`. Do **not** mount Secret Manager secrets on the Job.
 
 ### 2. Build both images
 
@@ -223,14 +228,13 @@ The Job must exist before the Service can call `RunJob`.
 gcloud run jobs deploy podcaster-worker \
   --project=$PROJECT --region=$REGION \
   --image=$IMAGE_BASE/worker:latest \
-  --service-account=$SA \
+  --service-account=$WORKER_SA \
   --tasks=1 --max-retries=1 --task-timeout=30m \
   --cpu=2 --memory=2Gi \
-  --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET \
-  --set-secrets=AGENT_API_KEY=agent-api-key:latest,FEED_USERNAME=feed-username:latest,FEED_PASSWORD=feed-password:latest
+  --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET
 ```
 
-`JOB_BACKEND=local` on the worker is required: `cmd/worker` already sets `DisableDispatcher`. Setting `cloudrun` there only makes `Validate()` require `CLOUD_RUN_JOB_NAME` for a process that never enqueues.
+`cmd/worker` disables job dispatch and serves no HTTP routes, so it needs no API/feed secrets, `PUBLIC_BASE_URL`, or `CLOUD_RUN_JOB_NAME`.
 
 Optional worker-only smoke (bypasses the service dispatcher). Prefer step 5 unless you are debugging the job image.
 
@@ -346,8 +350,8 @@ https://FEED_USERNAME:FEED_PASSWORD@HOST/podcast.xml
 | Deploy: reserved env `CLOUD_RUN_JOB` | Use `CLOUD_RUN_JOB_NAME` on the service. |
 | Deploy: `iam.allowedPolicyMemberDomains` | Org blocks `allUsers`. `--no-invoker-iam-check`. |
 | Public `GET /healthz` is HTML 404 | GFE reserved path. Use `/readyz`. |
-| Ingest 202, episode stuck `QUEUED` | Job missing, SA missing `jobsExecutorWithOverrides` or `serviceAccountUser` on itself, or job logs show a crash. |
-| Ingest 202, stuck `PROCESSING` | Worker died after CAS. Reconcile runs on service start and every `RECONCILE_INTERVAL` (default `5m`), resetting `PROCESSING` after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at`. |
+| Ingest 202, episode stuck `QUEUED` | Job missing, server SA missing `jobsExecutorWithOverrides` or `serviceAccountUser` on `podcaster-worker-sa`, or job logs show a crash. |
+| Ingest 202, stuck `PROCESSING` | Worker died after CAS. Reconcile runs on service start and every `RECONCILE_INTERVAL` (default `5m`), resetting `PROCESSING` after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at` and marking terminal `FAILED` once `dispatch_count` reaches the cap (default `3`). |
 | Per-user feed 500 `FAILED_PRECONDITION` | `podcast_id` Firestore indexes not `READY`. |
 | RSS links 404 / wrong host | `PUBLIC_BASE_URL` is not the hostname in the subscribe URL. |
 | Audio 200 but slow / disconnects | Signed URL IAM failed; service is proxying. Grant `iam.serviceAccountTokenCreator` on the runtime SA. |
@@ -357,7 +361,7 @@ https://FEED_USERNAME:FEED_PASSWORD@HOST/podcast.xml
 ### Operational notes
 
 - **Ingest → Job is not a queue.** Each `POST /v1/episodes` is a synchronous `jobs.run` RPC. Batch publishes can hit Cloud Run Jobs concurrency quotas (default 100). There is no DLQ.
-- **Reconcile runs on service start and periodically (`RECONCILE_INTERVAL`, default `5m`).** Under `JOB_BACKEND=cloudrun`, stranded `PROCESSING` rows reset after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at`, and deferred-enqueue `PENDING` rows retry on the next tick. With `--min-instances=0`, recovery waits until the next instance starts.
+- **Reconcile runs on service start and periodically (`RECONCILE_INTERVAL`, default `5m`).** Under `JOB_BACKEND=cloudrun`, stranded `PROCESSING` rows reset after `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` from `claimed_at`, deferred-enqueue `PENDING` rows retry on the next tick with atomic dispatch leasing, and persistently failing episodes transition to terminal `FAILED` once `dispatch_count` reaches `3`. With `--min-instances=0`, recovery waits until the next instance starts.
 - **Feed tokens are embedded in every enclosure URL.** Sharing one episode link leaks that show's listener token. Treat subscribe URLs as secrets, and rotate a compromised listener `password`/`token` via `POST /v1/podcasts/{id}/rotate` (or MCP `rotate_podcast_credentials`).
 - **Listener passwords live in Firestore/SQLite** on the `podcasts` document (plaintext). Anyone with `roles/datastore.user` can read them. Default-show secrets are in Secret Manager.
 - **Do not reuse `dev-agent-key` / `podcast`/`podcast`.** The process will start with them on Firestore/GCS.

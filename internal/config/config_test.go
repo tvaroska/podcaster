@@ -2,6 +2,7 @@ package config
 
 import (
 	"testing"
+	"time"
 )
 
 func TestFromEnvDevDefaults(t *testing.T) {
@@ -371,5 +372,166 @@ func TestTTSPhoneticsFileEnv(t *testing.T) {
 	}
 	if c.TTSPhoneticsFile != "/etc/podcaster/phonetics.json" {
 		t.Fatalf("TTSPhoneticsFile=%q, want /etc/podcaster/phonetics.json", c.TTSPhoneticsFile)
+	}
+}
+
+func TestValidateWorkerRejectsMockOnAnyCloudBackend(t *testing.T) {
+	// Worker succeeds without API/feed secrets, PUBLIC_BASE_URL, or JOB_BACKEND.
+	t.Setenv("AGENT_API_KEY", "")
+	t.Setenv("ADMIN_API_KEY", "")
+	t.Setenv("FEED_USERNAME", "")
+	t.Setenv("FEED_PASSWORD", "")
+	t.Setenv("FEED_TOKEN", "")
+	t.Setenv("PUBLIC_BASE_URL", "")
+	t.Setenv("STORE_BACKEND", "firestore")
+	t.Setenv("STORAGE_BACKEND", "gcs")
+	t.Setenv("JOB_BACKEND", "local")
+	t.Setenv("GCP_PROJECT", "demo")
+	t.Setenv("GCS_BUCKET", "bucket")
+	t.Setenv("TTS_ENGINE", "kokoro")
+	t.Setenv("KOKORO_MODEL_DIR", "/opt/kokoro/model")
+	t.Setenv("PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS", "")
+
+	cfg, err := FromEnvWorker()
+	if err != nil {
+		t.Fatalf("FromEnvWorker secret-free cloud worker failed: %v", err)
+	}
+	if cfg.AgentAPIKey != "" || cfg.FeedPassword != "" {
+		t.Fatalf("expected secret-free worker config, got api=%q feed=%q", cfg.AgentAPIKey, cfg.FeedPassword)
+	}
+
+	// Reject TTS_ENGINE=mock on EVERY cloud backend combination (Firestore-only, GCS-only, both).
+	cloudCases := []struct {
+		name    string
+		store   string
+		storage string
+	}{
+		{name: "firestore+local", store: BackendFirestore, storage: BackendLocal},
+		{name: "sqlite+gcs", store: BackendSQLite, storage: BackendGCS},
+		{name: "firestore+gcs", store: BackendFirestore, storage: BackendGCS},
+	}
+	for _, tc := range cloudCases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := &Config{
+				StoreBackend:   tc.store,
+				SQLitePath:     "data/test.db",
+				GCPProject:     "demo",
+				StorageBackend: tc.storage,
+				LocalDataDir:   "data",
+				GCSBucket:      "bucket",
+				TTSEngine:      EngineMock,
+			}
+			if err := c.ValidateWorker(); err == nil {
+				t.Fatalf("expected ValidateWorker error for mock TTS on %s", tc.name)
+			}
+			c.AllowCloudDevDefaults = true
+			if err := c.ValidateWorker(); err != nil {
+				t.Fatalf("expected ValidateWorker opt-in success on %s, got %v", tc.name, err)
+			}
+
+			t.Setenv("STORE_BACKEND", tc.store)
+			t.Setenv("STORAGE_BACKEND", tc.storage)
+			t.Setenv("GCP_PROJECT", "demo")
+			t.Setenv("GCS_BUCKET", "bucket")
+			t.Setenv("TTS_ENGINE", "mock")
+			t.Setenv("PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS", "")
+			if _, err := FromEnvWorker(); err == nil {
+				t.Fatalf("expected FromEnvWorker error for mock TTS on %s", tc.name)
+			}
+			t.Setenv("PODCASTER_ALLOW_CLOUD_DEV_DEFAULTS", "1")
+			if _, err := FromEnvWorker(); err != nil {
+				t.Fatalf("expected FromEnvWorker opt-in success on %s, got %v", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestValidateRejectsInvalidBaseURLAndBounds(t *testing.T) {
+	base := func() *Config {
+		return &Config{
+			PublicBaseURL:    "https://podcast.example.com",
+			AgentAPIKey:      "agent-secret",
+			FeedUsername:     "u",
+			FeedPassword:     "p",
+			StoreBackend:     BackendSQLite,
+			SQLitePath:       "data/p.db",
+			StorageBackend:   BackendLocal,
+			LocalDataDir:     "data",
+			JobBackend:       BackendLocal,
+			TTSEngine:        EngineMock,
+			WorkerTimeout:    5 * time.Minute,
+			KokoroSpeed:      0.95,
+			MinContentLength: 10,
+			MaxContentLength: 1000,
+			MaxTitleLength:   200,
+		}
+	}
+
+	for _, badURL := range []string{"", "ftp://example.com", "example.com", "https://", "http://0.0.0.0:8080", "http://[::]:8080", "https://u:p@example.com"} {
+		c := base()
+		c.PublicBaseURL = badURL
+		if err := c.Validate(); err == nil {
+			t.Fatalf("expected error for invalid PublicBaseURL %q", badURL)
+		}
+	}
+
+	c := base()
+	c.AdminAPIKey = c.AgentAPIKey
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error when ADMIN_API_KEY == AGENT_API_KEY")
+	}
+
+	c = base()
+	c.WorkerTimeout = -time.Second
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for negative WorkerTimeout")
+	}
+
+	c = base()
+	c.WorkerMaxRetries = -1
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for negative WorkerMaxRetries")
+	}
+
+	c = base()
+	c.ReconcileInterval = -time.Second
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for negative ReconcileInterval")
+	}
+
+	c = base()
+	c.ShutdownTimeout = -time.Second
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for negative ShutdownTimeout")
+	}
+
+	c = base()
+	c.KokoroSpeed = -0.5
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for negative KokoroSpeed")
+	}
+
+	c = base()
+	c.MinContentLength = 500
+	c.MaxContentLength = 100
+	if err := c.Validate(); err == nil {
+		t.Fatal("expected error for inverted content limits")
+	}
+
+	// Env zero values for positive-only knobs are rejected.
+	for _, key := range []string{"KOKORO_SPEED", "KOKORO_THREADS", "KOKORO_CONCURRENCY", "MIN_CONTENT_LENGTH", "MAX_CONTENT_LENGTH", "MAX_TITLE_LENGTH"} {
+		t.Run("zero_"+key, func(t *testing.T) {
+			t.Setenv("AGENT_API_KEY", "k")
+			t.Setenv("FEED_USERNAME", "u")
+			t.Setenv("FEED_PASSWORD", "p")
+			t.Setenv("STORE_BACKEND", "sqlite")
+			t.Setenv("STORAGE_BACKEND", "local")
+			t.Setenv("JOB_BACKEND", "local")
+			t.Setenv("TTS_ENGINE", "mock")
+			t.Setenv(key, "0")
+			if _, err := FromEnv(); err == nil {
+				t.Fatalf("expected error for %s=0", key)
+			}
+		})
 	}
 }

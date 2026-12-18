@@ -11,6 +11,7 @@ import (
 
 	"github.com/tvaroska/podcaster/internal/cover"
 	"github.com/tvaroska/podcaster/internal/episode"
+	"github.com/tvaroska/podcaster/internal/podcast"
 	"github.com/tvaroska/podcaster/internal/rss"
 	"github.com/tvaroska/podcaster/internal/storage"
 	"github.com/tvaroska/podcaster/internal/store"
@@ -116,12 +117,16 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) chaptersJSON(w http.ResponseWriter, r *http.Request) {
-	var podcastID string
-	if show := podcastFrom(r); show != nil {
+	var podcastID, epID string
+	if strings.HasPrefix(r.URL.Path, "/p/") {
+		show := podcastFrom(r)
+		if show == nil {
+			http.NotFound(w, r)
+			return
+		}
 		podcastID = show.ID
-	}
-	epID := strings.TrimSpace(r.PathValue("ep"))
-	if epID == "" {
+		epID = strings.TrimSpace(r.PathValue("ep"))
+	} else {
 		epID = strings.TrimSpace(r.PathValue("id"))
 	}
 	if epID == "" {
@@ -209,7 +214,7 @@ func (h *Handler) audio(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if err != nil {
-			h.logger().Debug("storage URL signing unavailable, falling back to proxy stream", "err", err)
+			h.logger().Warn("storage URL signing unavailable, falling back to proxy stream", "err", err)
 		}
 	}
 
@@ -243,7 +248,12 @@ func (h *Handler) audio(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) cover(w http.ResponseWriter, r *http.Request) {
 	if strings.HasPrefix(r.URL.Path, "/p/") {
-		if id := strings.ToLower(strings.TrimSpace(r.PathValue("id"))); id != "" && h.App != nil && h.App.Storage != nil {
+		id := strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+		if !podcast.ValidSlug(id) {
+			http.NotFound(w, r)
+			return
+		}
+		if h.App != nil && h.App.Storage != nil {
 			obj, err := h.App.Storage.Open(r.Context(), cover.PodcastCoverKey(id))
 			if err == nil {
 				defer obj.Close()
@@ -263,10 +273,14 @@ func (h *Handler) cover(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) episodeCover(w http.ResponseWriter, r *http.Request) {
-	epID := strings.TrimSpace(r.PathValue("ep"))
-	var podID string
-	if epID != "" {
+	var podID, epID string
+	if strings.HasPrefix(r.URL.Path, "/p/") {
 		podID = strings.ToLower(strings.TrimSpace(r.PathValue("id")))
+		if !podcast.ValidSlug(podID) {
+			http.NotFound(w, r)
+			return
+		}
+		epID = strings.TrimSpace(r.PathValue("ep"))
 	} else {
 		epID = strings.TrimSpace(r.PathValue("id"))
 	}
@@ -315,26 +329,24 @@ func (h *Handler) serveCoverObject(w http.ResponseWriter, r *http.Request, obj s
 	ct := meta.ContentType
 	if ct == "" || ct == "application/octet-stream" {
 		ct = "image/png"
-		if r.Method != http.MethodHead {
-			var sniff [512]byte
-			n, err := obj.Read(sniff[:])
-			if err != nil && !errors.Is(err, io.EOF) {
-				h.logger().Error("sniff cover", "key", meta.Key, "err", err)
-				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
-				return
+		var sniff [512]byte
+		n, err := obj.Read(sniff[:])
+		if err != nil && !errors.Is(err, io.EOF) {
+			h.logger().Error("sniff cover", "key", meta.Key, "err", err)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
+			return
+		}
+		if n > 0 {
+			if detected := http.DetectContentType(sniff[:n]); detected != "" && detected != "application/octet-stream" {
+				ct = detected
 			}
-			if n > 0 {
-				if detected := http.DetectContentType(sniff[:n]); detected != "" && detected != "application/octet-stream" {
-					ct = detected
-				}
-			}
-			if _, err := obj.Seek(0, io.SeekStart); err != nil {
-				h.logger().Error("rewind cover", "key", meta.Key, "err", err)
-				w.Header().Set("Cache-Control", "no-store")
-				http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
-				return
-			}
+		}
+		if _, err := obj.Seek(0, io.SeekStart); err != nil {
+			h.logger().Error("rewind cover", "key", meta.Key, "err", err)
+			w.Header().Set("Cache-Control", "no-store")
+			http.Error(w, "cover unavailable", http.StatusServiceUnavailable)
+			return
 		}
 	}
 	mod := meta.LastModified

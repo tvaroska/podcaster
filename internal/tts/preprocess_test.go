@@ -319,6 +319,48 @@ func TestPreprocessExternalPhoneticsOverlay(t *testing.T) {
 	if _, err := ParsePhoneticsJSON([]byte(`{"overrides":[{"pattern":"[unclosed","replacement":"x","regex":true}]}`)); err == nil {
 		t.Fatal("expected error for invalid overlay regex")
 	}
+
+	// Empty wrapper arrays succeed cleanly instead of falling through to flat map parse.
+	for _, emptyWrapper := range []string{`{"overrides":[]}`, `{"rules":[]}`, `{"overrides":null}`} {
+		got, err := ParsePhoneticsJSON([]byte(emptyWrapper))
+		if err != nil || len(got) != 0 {
+			t.Fatalf("ParsePhoneticsJSON(%s) = (%v, %v), want empty slice, nil", emptyWrapper, got, err)
+		}
+	}
+
+	// Strict schema rejects unknown fields, empty replacements, and trailing JSON.
+	for _, invalid := range []string{
+		`[{"term":"Acme","spoken":"Ack-mee"}]`,
+		`{"overrides":[{"term":"Acme","replacement":"Ack-mee","case_insensitive":true}]}`,
+		`{"overrides":[],"extra":1}`,
+		`{"overrides":[{"term":"Acme","replacement":"   "}]}`,
+		`{"Acme":""}`,
+		`{"Acme":"Ack-mee"} {"extra":"junk"}`,
+	} {
+		if _, err := ParsePhoneticsJSON([]byte(invalid)); err == nil {
+			t.Fatalf("expected error for invalid phonetics overlay %s", invalid)
+		}
+	}
+
+	// Non-ASCII Unicode terms match cleanly without dead ASCII \b boundaries.
+	uniEntries, err := ParsePhoneticsJSON([]byte(`{
+		"Café": "Kah-fay",
+		"Über": "Oo-ber",
+		"Škoda": "Shko-da",
+		"Łódź": "Wooj"
+	}`))
+	if err != nil {
+		t.Fatalf("ParsePhoneticsJSON unicode: %v", err)
+	}
+	uniChunks := PreprocessWithOptions("Visit café, über drivers in škoda cars near Łódź Łódź.", PreprocessOptions{Overlay: uniEntries})
+	if len(uniChunks) != 1 {
+		t.Fatalf("expected 1 chunk, got %+v", uniChunks)
+	}
+	for _, want := range []string{"Kah-fay", "Oo-ber", "Shko-da", "Wooj Wooj"} {
+		if !strings.Contains(uniChunks[0].Text, want) {
+			t.Fatalf("unicode overlay missing %q in %q", want, uniChunks[0].Text)
+		}
+	}
 }
 
 func TestPreprocessInlineChapterMarkersSplitAndPreserveTitles(t *testing.T) {

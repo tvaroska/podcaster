@@ -15,7 +15,7 @@ Missing or incorrect keys return `401` with `{"error":"invalid or missing bearer
 Podcaster supports a **3-tier publisher key hierarchy**:
 
 1. **Super Key (`ADMIN_API_KEY`, or `AGENT_API_KEY` if `ADMIN_API_KEY` is unset)**: Can create podcasts (`POST /v1/podcasts`), list all podcasts (`GET /v1/podcasts`), update any podcast (`PATCH /v1/podcasts/{id}`), rotate any podcast's listener or submit keys (`POST /v1/podcasts/{id}/rotate`), and publish/update/read episodes across all shows.
-2. **Per-User Submit Key (`submit_key` returned on `POST /v1/podcasts`)**: Scoped to a single show `{id}`. Can publish episodes (`POST /v1/podcasts/{id}/episodes` or `POST /v1/episodes`), update episodes (`PATCH /v1/episodes/{ep}`) for `{id}`, list/get episodes for `{id}`, view `{id}` (`GET /v1/podcasts/{id}`), update `{id}`'s metadata (`PATCH /v1/podcasts/{id}`), and rotate `{id}`'s listening credentials (`POST /v1/podcasts/{id}/rotate`). Cannot create/list other shows (`403 Forbidden`) and cannot read the RSS feed or MP3s directly.
+2. **Per-User Submit Key (`submit_key` returned on `POST /v1/podcasts`)**: Scoped to a single show `{id}`. Can publish episodes (`POST /v1/podcasts/{id}/episodes` or `POST /v1/episodes`), update episodes (`PATCH /v1/episodes/{ep}`) for `{id}`, list/get episodes for `{id}`, view `{id}`'s non-secret metadata (`GET /v1/podcasts/{id}`), update `{id}`'s metadata (`PATCH /v1/podcasts/{id}`), and trigger random listener credential rotation (`POST /v1/podcasts/{id}/rotate` with `{}`). Plaintext listener secrets (`password`, `token`, `subscribe_url`) and `submit_key` are redacted from all podcast responses for `submit_key` callers; rotating `submit_key` or setting custom `password`/`token` values requires the Super Key (`403 Forbidden`). Cannot create/list other shows (`403 Forbidden`) and cannot read the RSS feed or MP3s directly.
 3. **Default-Feed Submit Key (`AGENT_API_KEY` when `ADMIN_API_KEY` is also set)**: Scoped to publishing, updating (`PATCH /v1/episodes/{id}`), and listing episodes on the default feed (`podcast_id == ""`).
 
 ### Listener (feed + audio)
@@ -52,9 +52,11 @@ Content-Type: application/json
 | --- | --- | --- |
 | `id` | yes | URL slug: 2–32 chars, lowercase letter first, then lowercase letters, digits, or hyphens; must not end with a hyphen (`-`) or contain consecutive hyphens (`--`). Reserved names (`v1`, `audio`, `podcast`, …) are rejected. |
 | `title` | yes | 1–200 characters |
-| `description` | no | Optional RSS description |
-| `author` | no | Optional `itunes:author` (defaults to `PODCAST_AUTHOR`) |
+| `description` | no | Optional RSS description (up to 10 000 characters) |
+| `author` | no | Optional `itunes:author` (up to 200 characters; defaults to `PODCAST_AUTHOR`) |
 | `image_url` | no | Optional custom podcast cover icon (`http://` or `https://` URL, or an inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` data URI up to 5 MiB). Inline data URIs are decoded, stored in object storage, and rewritten to `{PUBLIC_BASE_URL}/p/{id}/cover.png`. When omitted, the RSS feed uses `/p/{id}/cover.png`. |
+| `password` | no | Optional custom listener Basic-auth password (8–256 chars, no whitespace/control chars; random if omitted) |
+| `token` | no | Optional custom listener feed/enclosure `?token=` (8–256 chars, no whitespace/control chars; independently generated if omitted) |
 
 `403` if called with a scoped submit key. `409` if `id` already exists. `422` invalid slug or fields.
 
@@ -104,7 +106,7 @@ List all private shows (including listener secrets and `submit_key`s — require
 
 ### `GET /v1/podcasts/{id}`
 
-Returns the single show object (same payload as `POST /v1/podcasts`, including `"submit_key"` and optional `"image_url"`). Accessible with the **Super Key** or `{id}`'s **Per-User Submit Key**. `404` unknown id, `403` for other scoped keys.
+Returns the single show object. Accessible with the **Super Key** (includes `"password"`, `"token"`, `"submit_key"`, and `"subscribe_url"`) or `{id}`'s **Per-User Submit Key** (metadata + `"feed_url"` only; secret fields are redacted). `404` unknown id, `403` for other scoped keys.
 
 ### `PATCH /v1/podcasts/{id}` (alias `PUT /v1/podcasts/{id}`)
 
@@ -126,11 +128,11 @@ Content-Type: application/json
 | Field | Required | Notes |
 | --- | --- | --- |
 | `title` | no | 1–200 characters (non-empty when provided) |
-| `description` | no | Updated RSS description (pass `""` to clear) |
-| `author` | no | Updated `itunes:author` (pass `""` to revert to `PODCAST_AUTHOR`) |
+| `description` | no | Updated RSS description, up to 10 000 characters (pass `""` to clear) |
+| `author` | no | Updated `itunes:author`, up to 200 characters (pass `""` to revert to `PODCAST_AUTHOR`) |
 | `image_url` | no | Updated custom podcast cover icon (`http://` or `https://` URL, inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` up to 5 MiB, or `""` to revert to `/p/{id}/cover.png`) |
 
-**Response `200 OK`**
+**Response `200 OK`** (Super Key callers receive secret fields; `submit_key` callers receive metadata + `feed_url` with `password`, `token`, `submit_key`, and `subscribe_url` omitted)
 
 ```json
 {
@@ -153,9 +155,9 @@ Content-Type: application/json
 
 ### `POST /v1/podcasts/{id}/rotate`
 
-Rotate or update credentials for show `{id}`. Accessible with the **Super Key** or `{id}`'s **Per-User Submit Key** (`submit_key` can rotate `{id}`'s listening credentials; rotating `submit_key` requires the Super Key or is supported per options).
+Rotate or update credentials for show `{id}`. Accessible with the **Super Key** (can rotate listener credentials, rotate `submit_key`, or set custom `password`/`token`, and receives the rotated secrets in the response) or `{id}`'s **Per-User Submit Key** (can trigger random listener credential rotation only — `rotate_submit_key` and custom `password`/`token` return `403 Forbidden`, and secret fields are omitted from the response).
 
-By default (with an empty body or `{}`), rotates the listener `password` and `token`, immediately invalidating the previous `subscribe_url` and `?token=` enclosure links. Accepts optional JSON:
+By default (with an empty body or `{}`), rotates the listener `password` and `token`, immediately invalidating the previous `subscribe_url` and `?token=` enclosure links. Sending `{"rotate_listener": false}` with no other rotation option returns `422 Unprocessable Entity`. Accepts optional JSON:
 
 ```http
 POST /v1/podcasts/alice/rotate HTTP/1.1
@@ -167,12 +169,12 @@ Content-Type: application/json
 
 | Field | Required | Notes |
 | --- | --- | --- |
-| `rotate_listener` | no | Defaults to `true` when no other field is set. Generates a new random listener `password` and `token`. |
-| `rotate_submit_key` | no | When `true`, generates a new random `submit_key` for publishing to `{id}`. |
-| `password` | no | Optional custom listener Basic Auth password (overrides random generation). |
-| `token` | no | Optional custom listener feed `?token=` (overrides random generation). |
+| `rotate_listener` | no | Defaults to `true` when omitted and no other field is set. Explicit `false` without another enabled option returns `422`. Generates a new random listener `password` and `token`. |
+| `rotate_submit_key` | no | **Super Key only** (`403` for `submit_key`). When `true`, generates a new random `submit_key` for publishing to `{id}`. |
+| `password` | no | **Super Key only** (`403` for `submit_key`). Optional custom listener Basic Auth password (8–256 chars). |
+| `token` | no | **Super Key only** (`403` for `submit_key`). Optional custom listener feed `?token=` (8–256 chars). |
 
-**Response `200 OK`**
+**Response `200 OK`** (secret fields returned to Super Key only; omitted for `submit_key` callers)
 
 ```json
 {
@@ -191,7 +193,7 @@ Content-Type: application/json
 }
 ```
 
-`404` if show `{id}` does not exist. `403` if authenticated with a key not authorized for `{id}`.
+`404` if show `{id}` does not exist. `403` if authenticated with a key not authorized for `{id}` or if a `submit_key` attempts `rotate_submit_key` / custom secrets. `422` if `rotate_listener: false` is sent with no other option or if custom secrets fail validation.
 
 ### `POST /v1/podcasts/{id}/episodes`
 
@@ -239,10 +241,10 @@ Content-Type: application/json
 | `voice_id` | no | Defaults to `DEFAULT_VOICE` (`af_heart`). Built-in Kokoro v1.0 English voices include US female (`af_heart`, `af_alloy`, `af_aoede`, `af_bella`, `af_jessica`, `af_kore`, `af_nicole`, `af_nova`, `af_river`, `af_sarah`, `af_sky`), US male (`am_adam`, `am_echo`, `am_eric`, `am_fenrir`, `am_liam`, `am_michael`, `am_onyx`, `am_puck`, `am_santa`), UK female (`bf_alice`, `bf_emma`, `bf_isabella`, `bf_lily`), and UK male (`bm_daniel`, `bm_fable`, `bm_george`, `bm_lewis`). Rejected if `VOICE_ALLOWLIST` is set and the id is not listed. |
 | `category` | no | Shown in the RSS `<category>`, and prefixed to `<description>` only when `description` is omitted. |
 | `image_url` | no | Optional per-episode artwork (`http://` or `https://` URL, or inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` up to 5 MiB), rendered as `<itunes:image>` on the RSS `<item>`. Inline data URIs are stored in object storage and rewritten to `/episodes/{id}/cover.png` (or `/p/{podcast_id}/episodes/{id}/cover.png`). |
-| `chapters` | no | Optional array of chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. When `content` also includes inline `[CHAPTER: <Title>]` markers, the worker resolves exact sample-accurate `start_seconds` and merges any matching chapter `url` / `image_url` metadata. |
+| `chapters` | no | Optional array of up to 500 chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. When `content` also includes inline `[CHAPTER: <Title>]` markers, the worker resolves exact sample-accurate `start_seconds` and merges any matching chapter `url` / `image_url` metadata. |
 | `podcast_id` | no | Show slug. Empty publishes to the default `/podcast.xml` feed. |
 
-Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (`413`, shared with `/mcp`).
+Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (`413`, shared with `/mcp`), and large writes (`> 256 KiB`) are concurrency-limited (`2` concurrent slots across REST writes and `POST /mcp`, returning `429 Too Many Requests` with `Retry-After: 1`).
 
 **Response `202 Accepted`**
 
@@ -263,6 +265,7 @@ Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (
 | `401` | Bad bearer token |
 | `413` | Request body exceeds `8 MiB` |
 | `422` | Validation error (`{"error":"content: content must be at least 10 characters"}` or `{"error":"podcast_id: podcast not found"}`) |
+| `429` | Too many concurrent large uploads (`> 256 KiB`); retry after `Retry-After` seconds |
 | `500` | Persist or cover storage failure |
 
 ### `GET /v1/episodes`
@@ -327,7 +330,7 @@ List recent episodes (newest first). Query: `status`, `podcast_id`, `only_defaul
 }
 ```
 
-`status` is one of `QUEUED`, `PROCESSING`, `READY`, `FAILED`. (`description`, `image_url`, and `chapters` are omitted when empty.)
+`status` is one of `QUEUED`, `PROCESSING`, `READY`, `FAILED`. Empty string and zero numeric fields are always present (`published_at` is `null` until `READY`); only `chapters` is omitted when empty.
 
 ### `PATCH /v1/episodes/{id}` (alias `PUT /v1/episodes/{id}`)
 
@@ -474,6 +477,8 @@ Stateless Streamable HTTP endpoint: `POST /mcp` (returns `405 Method Not Allowed
 | `description` | no | RSS description |
 | `author` | no | `itunes:author` |
 | `image_url` | no | Custom show cover icon (`http://`, `https://`, or `data:image/(png\|jpeg);base64,...`) |
+| `password` | no | Optional custom listener Basic-auth password (8–256 chars; generated if omitted) |
+| `token` | no | Optional custom listener enclosure/feed token (8–256 chars; independently generated if omitted) |
 
 Requires the Super Key. Returns `id`, `title`, `description`, `author`, `image_url` (if set), `username`, `password`, `token`, `submit_key`, `feed_url`, `subscribe_url`, `created_at`, and `message`.
 
@@ -483,11 +488,11 @@ Requires the Super Key. Returns `id`, `title`, `description`, `author`, `image_u
 | --- | --- | --- |
 | `podcast_id` (or `id`) | yes | Show slug (`alice`) |
 | `title` | no | Updated show title (1–200 chars) |
-| `description` | no | Updated RSS description (pass `""` to clear) |
-| `author` | no | Updated `itunes:author` (pass `""` to clear) |
+| `description` | no | Updated RSS description, up to 10 000 chars (pass `""` to clear) |
+| `author` | no | Updated `itunes:author`, up to 200 chars (pass `""` to clear) |
 | `image_url` | no | Updated custom podcast cover icon (`http://`, `https://`, `data:image/(png\|jpeg);base64,...`, or `""` to clear) |
 
-Accessible with the Super Key or that show's `submit_key`. Returns the updated show object (`id`, `title`, `description`, `author`, `image_url`, `username`, `password`, `token`, `submit_key`, `feed_url`, `subscribe_url`, `created_at`, and `message`).
+Accessible with the Super Key (returns full show object including secrets) or that show's `submit_key` (returns non-secret metadata + `feed_url`; `password`, `token`, `submit_key`, and `subscribe_url` are omitted).
 
 ### Tool `list_podcasts`
 
@@ -499,19 +504,19 @@ Requires the Super Key. Takes no required parameters. Returns `{"podcasts": [...
 | --- | --- | --- |
 | `podcast_id` (or `id`) | yes | Show slug (`alice`) |
 
-Accessible with the Super Key or that show's `submit_key`. Returns the show's metadata (including `image_url` when set), credentials (`username`, `password`, `token`, `submit_key`), `feed_url`, `subscribe_url`, and `created_at`.
+Accessible with the Super Key (includes `password`, `token`, `submit_key`, and `subscribe_url`) or that show's `submit_key` (metadata + `feed_url` only; secrets omitted).
 
 ### Tool `rotate_podcast_credentials`
 
 | Input | Required | Description |
 | --- | --- | --- |
 | `podcast_id` (or `id`) | yes | Show slug (`alice`) |
-| `rotate_listener` | no | Rotate listener `password` and `token` (defaults to `true` when no other option is set) |
-| `rotate_submit_key` | no | Rotate the show's publisher `submit_key` (default `false`) |
-| `password` | no | Optional custom listener password |
-| `token` | no | Optional custom listener `?token=` |
+| `rotate_listener` | no | Rotate listener `password` and `token` (defaults to `true` when omitted and no other option is set; explicit `false` alone returns an error) |
+| `rotate_submit_key` | no | **Super Key only.** Rotate the show's publisher `submit_key` (default `false`) |
+| `password` | no | **Super Key only.** Optional custom listener password (8–256 chars) |
+| `token` | no | **Super Key only.** Optional custom listener `?token=` (8–256 chars) |
 
-Accessible with the Super Key or that show's `submit_key`. Returns the updated show object with the new `password`, `token`, `submit_key`, `feed_url`, `subscribe_url`, `created_at`, and `message`.
+Accessible with the Super Key (returns updated secrets) or that show's `submit_key` (random listener rotation only; secrets omitted from response).
 
 ### Tool `publish_agent_update`
 

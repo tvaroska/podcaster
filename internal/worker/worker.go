@@ -118,82 +118,119 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 		return nil
 	}
 
-	voice := ep.VoiceID
-	if voice == "" {
-		voice = w.DefaultVoice
-	}
-
-	result, err := w.Engine.Synthesize(ctx, ep.ScriptText, voice)
-	if err != nil {
-		return w.fail(ctx, ep, fmt.Errorf("synthesize: %w", err))
-	}
-	defer result.Close()
-
-	ext := result.Extension
-	if ext == "" {
-		ext = "mp3"
-	}
-	key := episode.AudioObjectKey(ep.ID, ext)
-
 	var (
-		audioPath string
-		n         int64
-		uploadR   io.Reader
+		key              string
+		n                int64
+		contentType      string
+		duration         float64
+		resolvedChapters []episode.Chapter
+		createdBlob      bool
 	)
-	type namedDiskFile interface {
-		io.ReadSeeker
-		Name() string
-		Stat() (os.FileInfo, error)
-	}
-	if diskFile, ok := result.Reader.(namedDiskFile); ok {
-		if st, statErr := diskFile.Stat(); statErr == nil && st.Mode().IsRegular() {
-			if _, seekErr := diskFile.Seek(0, io.SeekStart); seekErr == nil {
-				audioPath = diskFile.Name()
-				n = st.Size()
-				uploadR = diskFile
+
+	// Reuse a surviving immutable audio blob from an earlier attempt so retries never
+	// publish mismatched size, duration, or chapter timestamps against existing audio.
+	if existingKey, size, ct, dur, ok := w.reuseExistingAudio(ctx, ep, log); ok {
+		key = existingKey
+		n = size
+		contentType = ct
+		duration = dur
+	} else {
+		voice := ep.VoiceID
+		if voice == "" {
+			voice = w.DefaultVoice
+		}
+
+		result, err := w.Engine.Synthesize(ctx, ep.ScriptText, voice)
+		if err != nil {
+			return w.fail(ctx, ep, fmt.Errorf("synthesize: %w", err))
+		}
+		defer result.Close()
+
+		ext := result.Extension
+		if ext == "" {
+			ext = "mp3"
+		}
+		key = episode.AudioObjectKey(ep.ID, ext)
+		contentType = result.ContentType
+		resolvedChapters = result.Chapters
+
+		var (
+			audioPath string
+			uploadR   io.Reader
+		)
+		type namedDiskFile interface {
+			io.ReadSeeker
+			Name() string
+			Stat() (os.FileInfo, error)
+		}
+		if diskFile, ok := result.Reader.(namedDiskFile); ok {
+			if st, statErr := diskFile.Stat(); statErr == nil && st.Mode().IsRegular() {
+				if _, seekErr := diskFile.Seek(0, io.SeekStart); seekErr == nil {
+					audioPath = diskFile.Name()
+					n = st.Size()
+					uploadR = diskFile
+				}
 			}
 		}
-	}
-	if audioPath == "" {
-		tmp, err := os.CreateTemp("", "podcaster-audio-*."+ext)
-		if err != nil {
-			return w.fail(ctx, ep, err)
-		}
-		audioPath = tmp.Name()
-		defer os.Remove(audioPath)
+		if audioPath == "" {
+			tmp, err := os.CreateTemp("", "podcaster-audio-*."+ext)
+			if err != nil {
+				return w.fail(ctx, ep, err)
+			}
+			audioPath = tmp.Name()
+			defer os.Remove(audioPath)
 
-		n, err = io.Copy(tmp, result.Reader)
-		closeErr := tmp.Close()
-		if err != nil {
-			return w.fail(ctx, ep, err)
+			n, err = io.Copy(tmp, result.Reader)
+			closeErr := tmp.Close()
+			if err != nil {
+				return w.fail(ctx, ep, err)
+			}
+			if closeErr != nil {
+				return w.fail(ctx, ep, closeErr)
+			}
+			f, err := os.Open(audioPath)
+			if err != nil {
+				return w.fail(ctx, ep, err)
+			}
+			defer f.Close()
+			uploadR = f
 		}
-		if closeErr != nil {
-			return w.fail(ctx, ep, closeErr)
-		}
-		f, err := os.Open(audioPath)
-		if err != nil {
-			return w.fail(ctx, ep, err)
-		}
-		defer f.Close()
-		uploadR = f
-	}
 
-	duration := result.DurationSeconds
-	if duration <= 0 && w.FFmpegBin != "" {
-		if d, perr := tts.ProbeDuration(ctx, w.FFmpegBin, audioPath); perr == nil {
-			duration = d
-		} else {
-			log.Warn("duration probe failed", "err", perr)
+		duration = result.DurationSeconds
+		if duration <= 0 {
+			duration = w.probeAudioFileDuration(ctx, audioPath, log)
 		}
-	}
-	if duration <= 0 {
-		if b, rerr := os.ReadFile(audioPath); rerr == nil {
-			duration = tts.MP3DurationSeconds(b)
-		}
-	}
 
-	if err := w.Storage.Put(ctx, key, uploadR, n, result.ContentType); err != nil {
-		return w.fail(ctx, ep, fmt.Errorf("store audio: %w", err))
+		// Re-check episode state right before upload so cancelled or already-published
+		// episodes do not write orphaned audio objects to storage.
+		checkCtx, checkCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		cur, gerr := w.Store.Get(checkCtx, ep.ID)
+		checkCancel()
+		if errors.Is(gerr, store.ErrNotFound) {
+			log.Info("episode missing before audio upload; skipping upload")
+			return nil
+		}
+		if gerr == nil && (cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage)) {
+			log.Info("episode cancelled or transitioned before audio upload; skipping upload", "status", cur.Status)
+			return nil
+		}
+
+		if err := w.Storage.Put(ctx, key, uploadR, n, contentType); err != nil {
+			return w.fail(ctx, ep, fmt.Errorf("store audio: %w", err))
+		}
+		createdBlob = true
+
+		// Verify the winning immutable blob matches our upload; if a concurrent attempt
+		// won storage first, reconcile size/duration from that blob and drop our chapters.
+		if storedSize, storedCT, storedDur, raced := w.reconcileUploadedAudio(ctx, key, n, log); raced {
+			n = storedSize
+			if storedCT != "" {
+				contentType = storedCT
+			}
+			duration = storedDur
+			resolvedChapters = nil
+			createdBlob = false
+		}
 	}
 
 	now := time.Now().UTC()
@@ -203,8 +240,10 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 		delay = defaultPublishRetryDelay
 	}
 	var (
-		published *episode.Episode
-		pubErr    error
+		published        *episode.Episode
+		pubErr           error
+		skippedStatus    episode.Status
+		skippedCancelled bool
 	)
 	for attempt := 0; attempt < defaultPublishAttempts; attempt++ {
 		if attempt > 0 {
@@ -213,15 +252,17 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 		pubCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		published, pubErr = w.Store.MutateEpisode(pubCtx, ep.ID, func(cur *episode.Episode) error {
 			if cur.Status != episode.StatusProcessing || episode.IsCancelledMessage(cur.ErrorMessage) {
+				skippedStatus = cur.Status
+				skippedCancelled = episode.IsCancelledMessage(cur.ErrorMessage)
 				return errSkipPublish
 			}
-			if len(result.Chapters) > 0 {
-				cur.Chapters = mergeResolvedChapters(cur.Chapters, result.Chapters)
+			if len(resolvedChapters) > 0 {
+				cur.Chapters = mergeResolvedChapters(cur.Chapters, resolvedChapters)
 			}
 			cur.Status = episode.StatusReady
 			cur.AudioURI = key
 			cur.FileSizeBytes = n
-			cur.ContentType = result.ContentType
+			cur.ContentType = contentType
 			cur.DurationSeconds = duration
 			cur.PublishedAt = &now
 			cur.ErrorMessage = ""
@@ -234,7 +275,16 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 		log.Warn("mark ready attempt failed", "attempt", attempt+1, "err", pubErr)
 	}
 	if errors.Is(pubErr, errSkipPublish) {
-		log.Info("episode cancelled or transitioned during synthesis; skipping publish")
+		// Delete a newly uploaded blob only on terminal cancellation; never delete on
+		// PENDING (where Reconcile expects the next worker to reuse it) or READY.
+		if createdBlob && skippedStatus == episode.StatusFailed && skippedCancelled && w.Storage != nil {
+			delCtx, delCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			if derr := w.Storage.Delete(delCtx, key); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+				log.Warn("failed to delete orphaned audio after cancel", "key", key, "err", derr)
+			}
+			delCancel()
+		}
+		log.Info("episode cancelled or transitioned during synthesis; skipping publish", "status", skippedStatus)
 		return nil
 	}
 	if pubErr != nil {
@@ -242,6 +292,90 @@ func (w *Worker) Process(ctx context.Context, id string) error {
 	}
 	log.Info("episode published", "bytes", n, "duration", duration, "key", key, "chapters", len(published.Chapters))
 	return nil
+}
+
+func (w *Worker) reuseExistingAudio(ctx context.Context, ep *episode.Episode, log *slog.Logger) (key string, size int64, contentType string, duration float64, ok bool) {
+	if w.Storage == nil {
+		return "", 0, "", 0, false
+	}
+	candidate := ep.AudioURI
+	if candidate == "" {
+		candidate = episode.AudioObjectKey(ep.ID, "mp3")
+	}
+	obj, err := w.Storage.Open(ctx, candidate)
+	if err != nil {
+		return "", 0, "", 0, false
+	}
+	defer obj.Close()
+	meta := obj.Stat()
+	if meta.Size <= 0 {
+		return "", 0, "", 0, false
+	}
+	ct := meta.ContentType
+	if ct == "" {
+		ct = "audio/mpeg"
+	}
+	dur := w.measureObjectDuration(ctx, obj, candidate, log)
+	log.Info("reusing surviving immutable audio object", "key", candidate, "bytes", meta.Size, "duration", dur)
+	return candidate, meta.Size, ct, dur, true
+}
+
+func (w *Worker) reconcileUploadedAudio(ctx context.Context, key string, expectedSize int64, log *slog.Logger) (size int64, contentType string, duration float64, raced bool) {
+	if w.Storage == nil {
+		return 0, "", 0, false
+	}
+	checkCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	obj, err := w.Storage.Open(checkCtx, key)
+	if err != nil {
+		return 0, "", 0, false
+	}
+	defer obj.Close()
+	meta := obj.Stat()
+	if meta.Size <= 0 || meta.Size == expectedSize {
+		return 0, "", 0, false
+	}
+	dur := w.measureObjectDuration(checkCtx, obj, key, log)
+	log.Info("reconciled episode metadata with winning immutable audio object", "key", key, "uploaded_bytes", expectedSize, "stored_bytes", meta.Size, "duration", dur)
+	return meta.Size, meta.ContentType, dur, true
+}
+
+func (w *Worker) probeAudioFileDuration(ctx context.Context, audioPath string, log *slog.Logger) float64 {
+	var duration float64
+	if w.FFmpegBin != "" {
+		if d, perr := tts.ProbeDuration(ctx, w.FFmpegBin, audioPath); perr == nil {
+			duration = d
+		} else {
+			log.Warn("duration probe failed", "err", perr)
+		}
+	}
+	if duration <= 0 {
+		if b, rerr := os.ReadFile(audioPath); rerr == nil {
+			duration = tts.MP3DurationSeconds(b)
+		}
+	}
+	return duration
+}
+
+func (w *Worker) measureObjectDuration(ctx context.Context, obj storage.Object, key string, log *slog.Logger) float64 {
+	ext := "mp3"
+	if dot := strings.LastIndex(key, "."); dot >= 0 && dot+1 < len(key) {
+		ext = key[dot+1:]
+	}
+	tmp, err := os.CreateTemp("", "podcaster-existing-*."+ext)
+	if err != nil {
+		log.Warn("create temp file for existing audio duration probe failed", "err", err)
+		return 0
+	}
+	tmpPath := tmp.Name()
+	defer os.Remove(tmpPath)
+	_, copyErr := io.Copy(tmp, obj)
+	closeErr := tmp.Close()
+	if copyErr != nil || closeErr != nil {
+		log.Warn("read existing audio for duration probe failed", "copy_err", copyErr, "close_err", closeErr)
+		return 0
+	}
+	return w.probeAudioFileDuration(ctx, tmpPath, log)
 }
 
 func mergeResolvedChapters(existing, resolved []episode.Chapter) []episode.Chapter {
@@ -280,7 +414,11 @@ func (w *Worker) fail(ctx context.Context, ep *episode.Episode, cause error) err
 	attempt, retrying := w.retryAttemptPending()
 	var errKeepTerminal = errors.New("preserve terminal status")
 	_, err := w.Store.MutateEpisode(failCtx, ep.ID, func(cur *episode.Episode) error {
-		if cur.Status == episode.StatusReady || cur.Status == episode.StatusFailed {
+		if cur.Status != episode.StatusProcessing {
+			return errKeepTerminal
+		}
+		// Fence stale workers when Reconcile + a newer worker have already advanced ClaimedAt.
+		if ep.ClaimedAt != nil && cur.ClaimedAt != nil && !cur.ClaimedAt.Equal(*ep.ClaimedAt) {
 			return errKeepTerminal
 		}
 		if retrying {

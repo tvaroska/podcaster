@@ -7,6 +7,7 @@ import (
 	"image"
 	"image/jpeg"
 	"image/png"
+	"strings"
 	"testing"
 
 	"github.com/tvaroska/podcaster/internal/episode"
@@ -177,5 +178,36 @@ func TestValidateListenerSecrets(t *testing.T) {
 	}
 	if err := ValidateRotate(RotateOptions{}); err != nil {
 		t.Fatalf("empty rotate options should be valid: %v", err)
+	}
+	no := false
+	var verr *episode.ValidationError
+	if err := ValidateRotate(RotateOptions{RotateListener: &no}); !errors.As(err, &verr) || verr.Field != "rotate_listener" {
+		t.Fatalf("expected rotate_listener ValidationError for explicit false no-op, got %v", err)
+	}
+	if err := ValidateRotate(RotateOptions{RotateListener: &no, RotateSubmitKey: true}); err != nil {
+		t.Fatalf("expected rotate_listener=false + rotate_submit_key=true to be valid, got %v", err)
+	}
+}
+
+func TestValidateAuthorDescriptionCapsAndValidSlug(t *testing.T) {
+	longAuthor := strings.Repeat("a", MaxAuthorLength+1)
+	longDesc := strings.Repeat("d", MaxDescriptionLength+1)
+	var verr *episode.ValidationError
+
+	if err := ValidateCreate(CreateInput{ID: "alice", Title: "Alice", Author: longAuthor}); !errors.As(err, &verr) || verr.Field != "author" {
+		t.Fatalf("expected author cap ValidationError on create, got %v", err)
+	}
+	if err := ValidateCreate(CreateInput{ID: "alice", Title: "Alice", Description: longDesc}); !errors.As(err, &verr) || verr.Field != "description" {
+		t.Fatalf("expected description cap ValidationError on create, got %v", err)
+	}
+	if err := ValidateUpdate(UpdateInput{Author: &longAuthor}); !errors.As(err, &verr) || verr.Field != "author" {
+		t.Fatalf("expected author cap ValidationError on update, got %v", err)
+	}
+	if err := ValidateUpdate(UpdateInput{Description: &longDesc}); !errors.As(err, &verr) || verr.Field != "description" {
+		t.Fatalf("expected description cap ValidationError on update, got %v", err)
+	}
+
+	if !ValidSlug("daily-news") || ValidSlug("v1") || ValidSlug("../etc") || ValidSlug("Alice") {
+		t.Fatal("ValidSlug returned unexpected result")
 	}
 }

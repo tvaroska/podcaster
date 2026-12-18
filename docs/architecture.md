@@ -47,7 +47,7 @@ Podcaster turns text posted by an agent into private, password-protected podcast
 | Default audio / chapters | `GET /audio/{id}.mp3`, `GET /episodes/{id}/chapters.json` | same |
 | Per-show feed | `GET /p/{id}/podcast.xml` | that show's Basic or token |
 | Per-show audio / chapters | `GET /p/{id}/audio/{ep}.mp3`, `GET /p/{id}/episodes/{ep}/chapters.json` | same |
-| Artwork | `GET /cover.png`, `GET /p/{id}/cover.png` | none (clients often fetch art without credentials) |
+| Artwork | `GET /cover.png`, `GET /p/{id}/cover.png`, `GET /episodes/{id}/cover.png`, `GET /p/{id}/episodes/{ep}/cover.png` | none (clients often fetch art without credentials) |
 
 On ingest the control plane:
 
@@ -77,7 +77,7 @@ Cloud Run Jobs: 2 vCPU, 2 GiB, no GPU. First execution after deploy is often 2�
 | SQLite (`modernc.org/sqlite`) | local / single instance |
 | Cloud Firestore | production: collections `episodes` and `podcasts` |
 
-Episode fields: `id`, `podcast_id`, `title`, `description`, `script_text`, `category`, `voice_id`, `image_url`, `chapters` (`chapters_json` in SQLite / `chapters` in Firestore), `status`, `audio_gcs_uri`, `duration_seconds`, `file_size_bytes`, `content_type`, `error_message`, `created_at`, `published_at`.
+Episode fields: `id`, `podcast_id`, `title`, `description`, `script_text`, `category`, `voice_id`, `image_url`, `chapters` (`chapters_json` in SQLite / `chapters` in Firestore), `status`, `audio_gcs_uri`, `duration_seconds`, `file_size_bytes`, `content_type`, `error_message`, `dispatch_count`, `created_at`, `claimed_at`, `published_at`.
 
 Show fields: `id` (slug), `title`, `description`, `author`, `image_url`, `username`, `password`, `token`, `submit_key`, `created_at`. Listener and per-show submit secrets are stored **plaintext** in this document.
 
@@ -113,7 +113,7 @@ Enclosure URLs in RSS still point at the control plane (`?token=`), not at GCS. 
 
 - CAS `PENDING` → `PROCESSING` is the primary lock. `READY` and terminal `FAILED` episodes (including cancelled ones) are never re-claimed.
 - Job `maxRetries: 1`. While `CLOUD_RUN_TASK_ATTEMPT < WORKER_MAX_RETRIES`, transient synthesis errors leave status `PROCESSING` so the next Cloud Run retry attempt (`TaskAttempt > 0`) reclaims `PROCESSING`; once retries are exhausted, the worker marks the episode terminal `FAILED`.
-- `Reconcile` runs on service start and periodically every `RECONCILE_INTERVAL` (default `5m`): under `JOB_BACKEND=cloudrun`, it resets stranded `PROCESSING` episodes whose `claimed_at` exceeds `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` back to `PENDING` via CAS and re-enqueues eligible `PENDING` rows. With Cloud Run `--min-instances=0`, recovery waits until an instance is running.
+- `Reconcile` runs on service start and periodically every `RECONCILE_INTERVAL` (default `5m`), paginating all stranded rows beyond 100 items: under `JOB_BACKEND=cloudrun`, it resets stranded `PROCESSING` episodes whose `claimed_at` exceeds `(WORKER_MAX_RETRIES + 1) × WORKER_TIMEOUT` back to `PENDING` (or marks them terminal `FAILED` once `dispatch_count` reaches `DefaultMaxDispatches = 3`), and atomically leases/increments `dispatch_count` before re-enqueueing eligible `PENDING` rows so concurrent replicas cannot double-dispatch. With Cloud Run `--min-instances=0`, recovery waits until an instance is running.
 
 ## Processing sequence
 
@@ -140,7 +140,7 @@ Agent                 Server                 Store           Worker             
 
 - **Agent / Publisher plane (3-tier Bearer auth, SHA-256 constant-time compare):**
   - **Super Key (`ADMIN_API_KEY`, or `AGENT_API_KEY` when `ADMIN_API_KEY` is unset):** Can create and list shows (`POST /v1/podcasts`, `GET /v1/podcasts`), update any show (`PATCH /v1/podcasts/{id}` / MCP `update_podcast`), rotate any show's listener or submit keys (`POST /v1/podcasts/{id}/rotate` / MCP `rotate_podcast_credentials`), and publish/update/read episodes across all shows.
-  - **Per-User Submit Key (`submit_key` returned on `POST /v1/podcasts`):** Scoped exclusively to show `{id}`. Can publish, update (`PATCH /v1/episodes/{ep}` / MCP `update_episode`), and read episodes for `{id}`, view `{id}` (`GET /v1/podcasts/{id}`), update `{id}`'s metadata (`PATCH /v1/podcasts/{id}` / MCP `update_podcast`), and rotate `{id}`'s listening credentials (`POST /v1/podcasts/{id}/rotate`). Cannot create/list other shows (`403`) and cannot read the RSS feed or MP3s directly.
+  - **Per-User Submit Key (`submit_key` returned on `POST /v1/podcasts`):** Scoped exclusively to show `{id}`. Can publish, update (`PATCH /v1/episodes/{ep}` / MCP `update_episode`), and read episodes for `{id}`, view `{id}`'s non-secret metadata (`GET /v1/podcasts/{id}`), update `{id}`'s metadata (`PATCH /v1/podcasts/{id}` / MCP `update_podcast`), and trigger random rotation of `{id}`'s listening credentials (`POST /v1/podcasts/{id}/rotate` with `{}`). Plaintext listener secrets (`password`, `token`, `subscribe_url`) and `submit_key` are redacted from responses for `submit_key` callers, and rotating `submit_key` or setting custom `password`/`token` requires the Super Key (`403`). Cannot create/list other shows (`403`) and cannot read the RSS feed or MP3s directly.
   - **Default-Feed Submit Key (`AGENT_API_KEY` when `ADMIN_API_KEY` is also set):** Scoped exclusively to publishing, updating (`PATCH /v1/episodes/{id}` / MCP `update_episode`), and listing episodes on the default feed (`podcast_id == ""`).
 - **Listener plane (Per-User Listening Key):** Per-show HTTP Basic (`username` / `password`) or `?token=`. Default show uses `FEED_*` (Secret Manager in GCP). User shows use `password` and `token` stored on the `podcasts` document, separated from the publisher `submit_key`.
 - **Credential rotation:** Sharing an episode link leaks that show's `?token=`. Tokens are not shared across shows, and default-show creds cannot read `/p/{id}/...`. A leaked listener `password` or `token` (or `submit_key`) can be rotated at any time via `POST /v1/podcasts/{id}/rotate` or the `rotate_podcast_credentials` MCP tool.

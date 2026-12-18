@@ -332,7 +332,7 @@ func cleanChapterTitle(title string) string {
 	return strings.TrimSpace(multiSpace.ReplaceAllString(title, " "))
 }
 
-func normalizeSegmentText(text string, overlayRules []phoneticRule) string {
+func normalizeSegmentText(text string, overlayRules []overlayPhoneticRule) string {
 	// Strip SSML before unescaping HTML so literal &lt;speak&gt; entities stay spoken.
 	text = ssmlTag.ReplaceAllString(text, " ")
 	text = html.UnescapeString(text)
@@ -428,9 +428,12 @@ func normalizeMidSentenceAbbreviations(text string) string {
 	return text
 }
 
-func applyPhoneticOverrides(text string, overlayRules []phoneticRule) string {
+func applyPhoneticOverrides(text string, overlayRules []overlayPhoneticRule) string {
 	for _, rule := range overlayRules {
 		text = rule.re.ReplaceAllString(text, rule.repl)
+		if rule.repeat {
+			text = rule.re.ReplaceAllString(text, rule.repl)
+		}
 	}
 	text = changERegex.ReplaceAllStringFunc(text, func(m string) string {
 		sub := changERegex.FindStringSubmatch(m)

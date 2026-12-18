@@ -31,7 +31,7 @@ func (h *Handler) createPodcast(w http.ResponseWriter, r *http.Request) {
 		h.writeAppError(w, "create podcast", err, "", "podcast already exists", "failed to create podcast")
 		return
 	}
-	writeJSON(w, http.StatusCreated, h.podcastJSON(show))
+	writeJSON(w, http.StatusCreated, h.podcastJSON(show, true))
 }
 
 func (h *Handler) listPodcasts(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +50,7 @@ func (h *Handler) listPodcasts(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]map[string]any, 0, len(list))
 	for _, show := range list {
-		out = append(out, h.podcastJSON(show))
+		out = append(out, h.podcastJSON(show, true))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"podcasts": out})
 }
@@ -70,7 +70,7 @@ func (h *Handler) getPodcast(w http.ResponseWriter, r *http.Request) {
 		h.writeAppError(w, "get podcast", err, "podcast not found", "", "failed to load podcast")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.podcastJSON(show))
+	writeJSON(w, http.StatusOK, h.podcastJSON(show, p.Role == auth.RoleAdmin))
 }
 
 func (h *Handler) updatePodcast(w http.ResponseWriter, r *http.Request) {
@@ -93,7 +93,7 @@ func (h *Handler) updatePodcast(w http.ResponseWriter, r *http.Request) {
 		h.writeAppError(w, "update podcast", err, "podcast not found", "", "failed to update podcast")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.podcastJSON(show))
+	writeJSON(w, http.StatusOK, h.podcastJSON(show, p.Role == auth.RoleAdmin))
 }
 
 func (h *Handler) rotatePodcast(w http.ResponseWriter, r *http.Request) {
@@ -113,42 +113,47 @@ func (h *Handler) rotatePodcast(w http.ResponseWriter, r *http.Request) {
 				writeDecodeError(w, err)
 				return
 			}
-			opts = podcast.RotateOptions{RotateListener: true}
+			opts = podcast.RotateOptions{}
 		}
-	} else {
-		opts = podcast.RotateOptions{RotateListener: true}
+	}
+	if p.Role != auth.RoleAdmin && (opts.RotateSubmitKey || strings.TrimSpace(opts.Password) != "" || strings.TrimSpace(opts.Token) != "") {
+		writeJSON(w, http.StatusForbidden, errorBody("admin key required to rotate submit_key or set custom listener credentials"))
+		return
 	}
 	show, err := h.App.RotatePodcastCredentials(r.Context(), id, opts)
 	if err != nil {
 		h.writeAppError(w, "rotate podcast credentials", err, "podcast not found", "", "failed to rotate podcast credentials")
 		return
 	}
-	writeJSON(w, http.StatusOK, h.podcastJSON(show))
+	writeJSON(w, http.StatusOK, h.podcastJSON(show, p.Role == auth.RoleAdmin))
 }
 
-func (h *Handler) podcastJSON(p *podcast.Podcast) map[string]any {
+func (h *Handler) podcastJSON(p *podcast.Podcast, includeSecrets bool) map[string]any {
 	base := h.Cfg.PublicBaseURL
 	if h.App != nil && h.App.Cfg != nil && h.App.Cfg.PublicBaseURL != "" {
 		base = h.App.Cfg.PublicBaseURL
 	}
 	feed := base + p.FeedPath()
-	subscribe := feed
-	if u, err := url.Parse(feed); err == nil {
-		u.User = url.UserPassword(p.Username, p.Password)
-		subscribe = u.String()
+	out := map[string]any{
+		"id":          p.ID,
+		"title":       p.Title,
+		"description": p.Description,
+		"author":      p.Author,
+		"image_url":   p.ImageURL,
+		"username":    p.Username,
+		"feed_url":    feed,
+		"created_at":  p.CreatedAt.UTC().Format(time.RFC3339),
 	}
-	return map[string]any{
-		"id":            p.ID,
-		"title":         p.Title,
-		"description":   p.Description,
-		"author":        p.Author,
-		"image_url":     p.ImageURL,
-		"username":      p.Username,
-		"password":      p.Password,
-		"token":         p.Token,
-		"submit_key":    p.SubmitKey,
-		"feed_url":      feed,
-		"subscribe_url": subscribe,
-		"created_at":    p.CreatedAt.UTC().Format(time.RFC3339),
+	if includeSecrets {
+		subscribe := feed
+		if u, err := url.Parse(feed); err == nil {
+			u.User = url.UserPassword(p.Username, p.Password)
+			subscribe = u.String()
+		}
+		out["password"] = p.Password
+		out["token"] = p.Token
+		out["submit_key"] = p.SubmitKey
+		out["subscribe_url"] = subscribe
 	}
+	return out
 }

@@ -21,4 +21,6 @@ repositoryEventConfig:
   repository: projects/sites-470716/locations/us-central1/connections/Github/repositories/tvaroska-podcaster
   push:
     branch: ^main$
-serviceAccount: projects/sites-470716/serviceAccounts/1076807043236-compute@developer.gserviceaccount.com
+# Dedicated test-only CI SA (least-privilege logging + Cloud Build source bucket only;
+# no Artifact Registry writer or deploy permissions). Provision before re-importing.
+serviceAccount: projects/sites-470716/serviceAccounts/cloudbuild-ci-sa@sites-470716.iam.gserviceaccount.com

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 )
@@ -131,5 +133,19 @@ func TestLocalStorageConcurrentPut(t *testing.T) {
 	}
 	if !bytes.Equal(got, payload) {
 		t.Fatalf("stored payload mismatch: got %d bytes, want %d bytes", len(got), len(payload))
+	}
+}
+
+func TestLocalStorageOpenDirectoryReturnsNotFound(t *testing.T) {
+	dir := t.TempDir()
+	s, err := OpenLocal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(dir, "covers", "episodes"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Open(t.Context(), "covers/episodes"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Open directory: got %v, want ErrNotFound", err)
 	}
 }

@@ -16,6 +16,8 @@ BUCKET="${BUCKET:-podcaster-${PROJECT}}"
 REPO="${REPO:-podcaster}"
 SA_NAME="${SA_NAME:-podcaster-sa}"
 SA="${SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
+WORKER_SA_NAME="${WORKER_SA_NAME:-podcaster-worker-sa}"
+WORKER_SA="${WORKER_SA_NAME}@${PROJECT}.iam.gserviceaccount.com"
 JOB_NAME="${JOB_NAME:-podcaster-worker}"
 SERVICE_NAME="${SERVICE_NAME:-podcaster}"
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -25,7 +27,7 @@ need gcloud
 need openssl
 
 gcloud config set project "$PROJECT" >/dev/null
-echo "==> project=$PROJECT region=$REGION bucket=$BUCKET sa=$SA"
+echo "==> project=$PROJECT region=$REGION bucket=$BUCKET sa=$SA worker_sa=$WORKER_SA"
 
 echo "==> enable APIs"
 gcloud services enable \
@@ -99,27 +101,34 @@ fi
 gcloud storage buckets update "gs://$BUCKET" \
   --lifecycle-file="$ROOT/deploy/gcs-lifecycle.json"
 
-echo "==> runtime service account"
+echo "==> runtime service accounts (control plane + least-privilege worker)"
 if ! gcloud iam service-accounts describe "$SA" --project="$PROJECT" >/dev/null 2>&1; then
   gcloud iam service-accounts create "$SA_NAME" \
     --project="$PROJECT" \
-    --display-name="podcaster"
+    --display-name="podcaster control plane"
+fi
+if ! gcloud iam service-accounts describe "$WORKER_SA" --project="$PROJECT" >/dev/null 2>&1; then
+  gcloud iam service-accounts create "$WORKER_SA_NAME" \
+    --project="$PROJECT" \
+    --display-name="podcaster worker"
 fi
 
-bind() {
+bind_sa() {
+  local target="$1" role="$2"
   gcloud projects add-iam-policy-binding "$PROJECT" \
-    --member="serviceAccount:$SA" \
-    --role="$1" \
+    --member="serviceAccount:$target" \
+    --role="$role" \
     --condition=None \
     --quiet >/dev/null
 }
 
 echo "==> IAM"
-bind roles/datastore.user
-bind roles/logging.logWriter
-bind roles/secretmanager.secretAccessor
+# Control-plane SA: Firestore, logs, Secret Manager, RunJob overrides, bucket, signBlob.
+bind_sa "$SA" roles/datastore.user
+bind_sa "$SA" roles/logging.logWriter
+bind_sa "$SA" roles/secretmanager.secretAccessor
 # Needed so the control plane can RunJob with EPISODE_ID env overrides.
-bind roles/run.jobsExecutorWithOverrides
+bind_sa "$SA" roles/run.jobsExecutorWithOverrides
 
 gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
   --member="serviceAccount:$SA" \
@@ -133,8 +142,17 @@ gcloud iam service-accounts add-iam-policy-binding "$SA" \
   --role=roles/iam.serviceAccountTokenCreator \
   --quiet >/dev/null
 
-# Cloud Run Jobs execute as this SA; the caller (also this SA) must be allowed to act as it.
-gcloud iam service-accounts add-iam-policy-binding "$SA" \
+# Worker SA: Firestore, logs, and GCS bucket only (no Secret Manager, no RunJob, no signBlob).
+bind_sa "$WORKER_SA" roles/datastore.user
+bind_sa "$WORKER_SA" roles/logging.logWriter
+
+gcloud storage buckets add-iam-policy-binding "gs://$BUCKET" \
+  --member="serviceAccount:$WORKER_SA" \
+  --role=roles/storage.objectAdmin \
+  --quiet >/dev/null
+
+# Control-plane SA must be allowed to act as the worker SA when launching Cloud Run Jobs.
+gcloud iam service-accounts add-iam-policy-binding "$WORKER_SA" \
   --project="$PROJECT" \
   --member="serviceAccount:$SA" \
   --role=roles/iam.serviceAccountUser \
@@ -208,6 +226,6 @@ echo "  gcloud builds submit --project=$PROJECT --config=deploy/cloudbuild.yaml 
 echo "  # then deploy job podcaster-worker, then service podcaster"
 echo
 echo "  IMAGE_BASE=${IMAGE_BASE}"
-echo "  JOB=$JOB_NAME  SERVICE=$SERVICE_NAME  SA=$SA  BUCKET=$BUCKET"
+echo "  JOB=$JOB_NAME  SERVICE=$SERVICE_NAME  SA=$SA  WORKER_SA=$WORKER_SA  BUCKET=$BUCKET"
 echo "  Read secrets:"
 echo "    gcloud secrets versions access latest --secret=agent-api-key --project=$PROJECT"

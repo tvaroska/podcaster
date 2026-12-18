@@ -4,11 +4,11 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"regexp"
 	"sort"
 	"strings"
-	"unicode"
 	"unicode/utf8"
 )
 
@@ -42,6 +42,36 @@ func LoadPhoneticsFile(path string) ([]PhoneticEntry, error) {
 	return ParsePhoneticsJSON(raw)
 }
 
+func decodeStrictJSON(raw []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing struct{}
+	if err := dec.Decode(&trailing); err != io.EOF {
+		if err == nil {
+			return fmt.Errorf("unexpected trailing JSON data")
+		}
+		return err
+	}
+	return nil
+}
+
+func isWrapperObject(rawMap map[string]json.RawMessage) bool {
+	for _, key := range []string{"overrides", "rules"} {
+		val, ok := rawMap[key]
+		if !ok {
+			continue
+		}
+		v := bytes.TrimSpace(val)
+		if len(v) > 0 && (v[0] == '[' || bytes.Equal(v, []byte("null"))) {
+			return true
+		}
+	}
+	return false
+}
+
 // ParsePhoneticsJSON parses an external phonetics overlay payload.
 func ParsePhoneticsJSON(raw []byte) ([]PhoneticEntry, error) {
 	trimmed := bytes.TrimSpace(raw)
@@ -52,20 +82,27 @@ func ParsePhoneticsJSON(raw []byte) ([]PhoneticEntry, error) {
 	var entries []PhoneticEntry
 	switch trimmed[0] {
 	case '[':
-		if err := json.Unmarshal(trimmed, &entries); err != nil {
+		if err := decodeStrictJSON(trimmed, &entries); err != nil {
 			return nil, fmt.Errorf("parse phonetics array: %w", err)
 		}
 	case '{':
-		var wrapper struct {
-			Overrides []PhoneticEntry `json:"overrides"`
-			Rules     []PhoneticEntry `json:"rules"`
+		var rawMap map[string]json.RawMessage
+		if err := decodeStrictJSON(trimmed, &rawMap); err != nil {
+			return nil, fmt.Errorf("parse phonetics object: %w", err)
 		}
-		if err := json.Unmarshal(trimmed, &wrapper); err == nil && (len(wrapper.Overrides) > 0 || len(wrapper.Rules) > 0) {
+		if isWrapperObject(rawMap) {
+			var wrapper struct {
+				Overrides []PhoneticEntry `json:"overrides"`
+				Rules     []PhoneticEntry `json:"rules"`
+			}
+			if err := decodeStrictJSON(trimmed, &wrapper); err != nil {
+				return nil, fmt.Errorf("parse phonetics wrapper: %w", err)
+			}
 			entries = append(entries, wrapper.Overrides...)
 			entries = append(entries, wrapper.Rules...)
 		} else {
 			var flat map[string]string
-			if err := json.Unmarshal(trimmed, &flat); err != nil {
+			if err := decodeStrictJSON(trimmed, &flat); err != nil {
 				return nil, fmt.Errorf("parse phonetics map: %w", err)
 			}
 			keys := make([]string, 0, len(flat))
@@ -96,15 +133,23 @@ func ParsePhoneticsJSON(raw []byte) ([]PhoneticEntry, error) {
 	return entries, nil
 }
 
-func isWordRune(r rune) bool {
-	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+// isASCIIWordRune matches Go RE2's \b definition ([0-9A-Za-z_]) so non-ASCII letters
+// (e.g. Café, Über, Škoda) fall back to explicit delimiter boundaries instead of a dead \b.
+func isASCIIWordRune(r rune) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '_'
 }
 
-func compilePhoneticEntries(entries []PhoneticEntry) ([]phoneticRule, error) {
+type overlayPhoneticRule struct {
+	re     *regexp.Regexp
+	repl   string
+	repeat bool
+}
+
+func compilePhoneticEntries(entries []PhoneticEntry) ([]overlayPhoneticRule, error) {
 	if len(entries) == 0 {
 		return nil, nil
 	}
-	rules := make([]phoneticRule, 0, len(entries))
+	rules := make([]overlayPhoneticRule, 0, len(entries))
 	for i, e := range entries {
 		term := strings.TrimSpace(e.Term)
 		pat := strings.TrimSpace(e.Pattern)
@@ -114,8 +159,14 @@ func compilePhoneticEntries(entries []PhoneticEntry) ([]phoneticRule, error) {
 		if pat == "" {
 			return nil, fmt.Errorf("phonetics entry %d: empty term/pattern", i)
 		}
-		var expr string
-		repl := e.Replacement
+		if strings.TrimSpace(e.Replacement) == "" {
+			return nil, fmt.Errorf("phonetics entry %d (%q): empty replacement", i, pat)
+		}
+		var (
+			expr      string
+			usedDelim bool
+			repl      = e.Replacement
+		)
 		if e.Regex {
 			expr = pat
 		} else {
@@ -128,17 +179,19 @@ func compilePhoneticEntries(entries []PhoneticEntry) ([]phoneticRule, error) {
 				b.WriteString(`(?i)`)
 			}
 			var prefixRepl, suffixRepl string
-			if isWordRune(first) {
+			if isASCIIWordRune(first) {
 				b.WriteString(`\b`)
 			} else {
+				usedDelim = true
 				groupIdx++
 				b.WriteString(`(^|[\s(\["'])`)
 				prefixRepl = fmt.Sprintf("${%d}", groupIdx)
 			}
 			b.WriteString(regexp.QuoteMeta(pat))
-			if isWordRune(last) {
+			if isASCIIWordRune(last) {
 				b.WriteString(`\b`)
 			} else {
+				usedDelim = true
 				groupIdx++
 				b.WriteString(`($|[\s.,;:!?\)\]"'])`)
 				suffixRepl = fmt.Sprintf("${%d}", groupIdx)
@@ -150,7 +203,10 @@ func compilePhoneticEntries(entries []PhoneticEntry) ([]phoneticRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("phonetics entry %d (%q): %w", i, pat, err)
 		}
-		rules = append(rules, phoneticRule{re: re, repl: repl})
+		// Run a second pass for non-ASCII delimiter-bounded rules when the replacement
+		// itself cannot re-match, so adjacent occurrences ("Łódź Łódź") both expand.
+		repeat := usedDelim && !re.MatchString(e.Replacement)
+		rules = append(rules, overlayPhoneticRule{re: re, repl: repl, repeat: repeat})
 	}
 	return rules, nil
 }

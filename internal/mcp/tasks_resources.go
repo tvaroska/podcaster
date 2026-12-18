@@ -456,13 +456,26 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 	})
 
 	readEpisodeResource := func(ctx context.Context, req *mcpsdk.ReadResourceRequest) (*mcpsdk.ReadResourceResult, error) {
-		if _, err := principalFromContext(ctx); err != nil {
+		p, err := principalFromContext(ctx)
+		if err != nil {
 			return nil, err
 		}
 		uri := req.Params.URI
 		showID, epID, sub, ok := parseEpisodeResourceURI(uri)
 		if !ok {
 			return nil, mcpsdk.ResourceNotFoundError(uri)
+		}
+		// Authorize show scope before hitting the store so cross-tenant probes cannot
+		// enumerate episode IDs or trigger unauthorized store reads.
+		switch p.Role {
+		case auth.RoleDefaultSubmitter:
+			if showID != DefaultShowResourceSlug {
+				return nil, errors.New("forbidden: default submit key cannot access user podcast episode")
+			}
+		case auth.RolePodcastSubmitter:
+			if showID != p.PodcastID {
+				return nil, errors.New("forbidden: submit key is scoped to podcast " + p.PodcastID)
+			}
 		}
 		ep, err := a.Store.Get(ctx, epID)
 		if err != nil {

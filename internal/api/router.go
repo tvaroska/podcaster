@@ -1,9 +1,11 @@
 package api
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -16,12 +18,19 @@ import (
 	"github.com/tvaroska/podcaster/internal/store"
 )
 
+const (
+	defaultLargeWriteThresholdBytes int64 = 256 << 10
+	defaultMaxConcurrentLargeWrites       = 2
+)
+
 type Handler struct {
-	App   *app.App
-	Cfg   *config.Config
-	Cover []byte
-	Log   *slog.Logger
-	MCP   http.Handler
+	App                      *app.App
+	Cfg                      *config.Config
+	Cover                    []byte
+	Log                      *slog.Logger
+	MCP                      http.Handler
+	LargeWriteThresholdBytes int64
+	MaxConcurrentLargeWrites int
 }
 
 func (h *Handler) logger() *slog.Logger {
@@ -41,20 +50,29 @@ func (h *Handler) feed() auth.FeedCreds {
 
 func (h *Handler) Router() http.Handler {
 	mux := http.NewServeMux()
+	maxConc := h.MaxConcurrentLargeWrites
+	if maxConc <= 0 {
+		maxConc = defaultMaxConcurrentLargeWrites
+	}
+	largeWriteSem := make(chan struct{}, maxConc)
+	writeRoute := func(fn http.HandlerFunc) http.HandlerFunc {
+		return h.requireAgent(h.limitLargeWrites(largeWriteSem, fn))
+	}
+
 	mux.HandleFunc("GET /healthz", h.healthz)
 	mux.HandleFunc("GET /readyz", h.readyz)
-	mux.HandleFunc("POST /v1/episodes", h.requireAgent(h.createEpisode))
+	mux.HandleFunc("POST /v1/episodes", writeRoute(h.createEpisode))
 	mux.HandleFunc("GET /v1/episodes", h.requireAgent(h.listEpisodes))
 	mux.HandleFunc("GET /v1/episodes/{id}", h.requireAgent(h.getEpisode))
-	mux.HandleFunc("PATCH /v1/episodes/{id}", h.requireAgent(h.updateEpisode))
-	mux.HandleFunc("PUT /v1/episodes/{id}", h.requireAgent(h.updateEpisode))
-	mux.HandleFunc("POST /v1/podcasts", h.requireAgent(h.createPodcast))
+	mux.HandleFunc("PATCH /v1/episodes/{id}", writeRoute(h.updateEpisode))
+	mux.HandleFunc("PUT /v1/episodes/{id}", writeRoute(h.updateEpisode))
+	mux.HandleFunc("POST /v1/podcasts", writeRoute(h.createPodcast))
 	mux.HandleFunc("GET /v1/podcasts", h.requireAgent(h.listPodcasts))
 	mux.HandleFunc("GET /v1/podcasts/{id}", h.requireAgent(h.getPodcast))
-	mux.HandleFunc("PATCH /v1/podcasts/{id}", h.requireAgent(h.updatePodcast))
-	mux.HandleFunc("PUT /v1/podcasts/{id}", h.requireAgent(h.updatePodcast))
-	mux.HandleFunc("POST /v1/podcasts/{id}/rotate", h.requireAgent(h.rotatePodcast))
-	mux.HandleFunc("POST /v1/podcasts/{id}/episodes", h.requireAgent(h.createPodcastEpisode))
+	mux.HandleFunc("PATCH /v1/podcasts/{id}", writeRoute(h.updatePodcast))
+	mux.HandleFunc("PUT /v1/podcasts/{id}", writeRoute(h.updatePodcast))
+	mux.HandleFunc("POST /v1/podcasts/{id}/rotate", writeRoute(h.rotatePodcast))
+	mux.HandleFunc("POST /v1/podcasts/{id}/episodes", writeRoute(h.createPodcastEpisode))
 	mux.HandleFunc("GET /podcast.xml", h.requireFeed(h.podcastXML))
 	mux.HandleFunc("HEAD /podcast.xml", h.requireFeed(h.podcastXML))
 	mux.HandleFunc("GET /feed.xml", h.requireFeed(h.podcastXML))
@@ -82,10 +100,69 @@ func (h *Handler) Router() http.Handler {
 	if h.MCP != nil {
 		mcp := h.requireAgentHandler(h.MCP)
 		mux.Handle("GET /mcp", mcp)
-		mux.Handle("POST /mcp", mcp)
+		mux.Handle("POST /mcp", h.requireAgentHandler(h.limitLargeWritesHandler(largeWriteSem, h.MCP)))
 		mux.Handle("DELETE /mcp", mcp)
 	}
 	return logging(h.logger(), mux)
+}
+
+type multiReadCloser struct {
+	io.Reader
+	io.Closer
+}
+
+func (h *Handler) largeWriteThreshold() int64 {
+	if h.LargeWriteThresholdBytes > 0 {
+		return h.LargeWriteThresholdBytes
+	}
+	return defaultLargeWriteThresholdBytes
+}
+
+func (h *Handler) limitLargeWrites(sem chan struct{}, next http.HandlerFunc) http.HandlerFunc {
+	wrapped := h.limitLargeWritesHandler(sem, next)
+	return wrapped.ServeHTTP
+}
+
+func (h *Handler) limitLargeWritesHandler(sem chan struct{}, next http.Handler) http.Handler {
+	threshold := h.largeWriteThreshold()
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.ContentLength > threshold {
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			default:
+				w.Header().Set("Retry-After", "1")
+				writeJSON(w, http.StatusTooManyRequests, errorBody("too many concurrent large uploads; retry shortly"))
+				return
+			}
+			next.ServeHTTP(w, r)
+			return
+		}
+		if r.ContentLength < 0 && r.Body != nil {
+			buf, err := io.ReadAll(io.LimitReader(r.Body, threshold+1))
+			if err != nil {
+				writeJSON(w, http.StatusBadRequest, errorBody("failed to read request body"))
+				return
+			}
+			origBody := r.Body
+			if int64(len(buf)) > threshold {
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				default:
+					_ = origBody.Close()
+					w.Header().Set("Retry-After", "1")
+					writeJSON(w, http.StatusTooManyRequests, errorBody("too many concurrent large uploads; retry shortly"))
+					return
+				}
+			}
+			r.Body = &multiReadCloser{
+				Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+				Closer: origBody,
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func (h *Handler) healthz(w http.ResponseWriter, _ *http.Request) {

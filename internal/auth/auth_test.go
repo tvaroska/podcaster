@@ -65,6 +65,22 @@ func TestFeedAuth(t *testing.T) {
 			t.Fatal("derived token should pass")
 		}
 	})
+
+	t.Run("empty username or password disables derived token", func(t *testing.T) {
+		for _, creds := range []FeedCreds{
+			{},
+			{Username: "podcast"},
+			{Password: "s3cret"},
+		} {
+			if tok := creds.ExpectedToken(); tok != "" {
+				t.Fatalf("creds %+v: expected empty token, got %q", creds, tok)
+			}
+			r := httptest.NewRequest(http.MethodGet, "/podcast.xml?token=", nil)
+			if creds.CheckFeed(r) {
+				t.Fatalf("creds %+v: empty token must fail", creds)
+			}
+		}
+	})
 }
 
 func TestBearer(t *testing.T) {

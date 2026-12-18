@@ -49,6 +49,7 @@ type fsDoc struct {
 	FileSizeBytes   int64             `firestore:"file_size_bytes"`
 	ContentType     string            `firestore:"content_type"`
 	ErrorMessage    string            `firestore:"error_message"`
+	DispatchCount   int               `firestore:"dispatch_count"`
 	CreatedAt       time.Time         `firestore:"created_at"`
 	ClaimedAt       *time.Time        `firestore:"claimed_at,omitempty"`
 	PublishedAt     *time.Time        `firestore:"published_at"`
@@ -85,6 +86,7 @@ func toDoc(ep *episode.Episode) fsDoc {
 		FileSizeBytes:   ep.FileSizeBytes,
 		ContentType:     ep.ContentType,
 		ErrorMessage:    ep.ErrorMessage,
+		DispatchCount:   ep.DispatchCount,
 		CreatedAt:       ep.CreatedAt.UTC(),
 		ClaimedAt:       claimed,
 		PublishedAt:     pub,
@@ -122,6 +124,7 @@ func fromDoc(d fsDoc) *episode.Episode {
 		FileSizeBytes:   d.FileSizeBytes,
 		ContentType:     d.ContentType,
 		ErrorMessage:    d.ErrorMessage,
+		DispatchCount:   d.DispatchCount,
 		CreatedAt:       d.CreatedAt.UTC(),
 		ClaimedAt:       claimed,
 		PublishedAt:     pub,

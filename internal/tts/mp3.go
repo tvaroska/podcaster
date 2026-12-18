@@ -134,17 +134,29 @@ func mpegSampleRate(version, idx int) int {
 }
 
 func xingFrames(frame []byte, version, channels int) int {
-	side := 17
+	if len(frame) < 4 {
+		return 0
+	}
+	crc := 0
+	if frame[1]&0x01 == 0 {
+		// protection_bit == 0 indicates a 16-bit CRC immediately following the 4-byte header.
+		crc = 2
+	}
+	var side int
 	if version == 1 {
 		if channels == 1 {
 			side = 17
 		} else {
 			side = 32
 		}
-	} else if channels != 1 {
-		side = 9
+	} else {
+		if channels == 1 {
+			side = 9
+		} else {
+			side = 17
+		}
 	}
-	off := 4 + side
+	off := 4 + crc + side
 	if off+8 > len(frame) {
 		return 0
 	}

@@ -16,6 +16,7 @@ import (
 	"github.com/tvaroska/podcaster/internal/auth"
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
+	"github.com/tvaroska/podcaster/internal/store"
 	"github.com/tvaroska/podcaster/internal/tts"
 )
 
@@ -348,9 +349,19 @@ func TestMCPSEP2663TasksLifecycleAndIsolation(t *testing.T) {
 		t.Fatalf("default submitter tasks/list leaked per-show tasks: %+v", defAll.Tasks)
 	}
 
-	// Per-show isolation: Alice cannot get/cancel/list Bob's PENDING or READY task (SG-7).
+	// Per-show isolation: Alice cannot get/update/cancel/list Bob's PENDING or READY task (SG-7, PS-3).
 	if _, err := mcpsdk.CallCustomMethod[*TaskGetParams, *TaskResult](ctx, aliceSession, "tasks/get", &TaskGetParams{TaskID: readyBob.ID}); err == nil {
 		t.Fatal("expected error when alice reads bob task")
+	}
+	hijackTitle := "Hijacked Title"
+	if _, err := mcpsdk.CallCustomMethod[*TaskUpdateParams, *TaskResult](ctx, aliceSession, "tasks/update", &TaskUpdateParams{TaskID: pendingBob.ID, Title: &hijackTitle}); err == nil {
+		t.Fatal("expected error when alice updates bob task")
+	}
+	if _, err := mcpsdk.CallCustomMethod[*TaskUpdateParams, *TaskResult](ctx, defSession, "tasks/update", &TaskUpdateParams{TaskID: pendingBob.ID, Title: &hijackTitle}); err == nil {
+		t.Fatal("expected error when default submitter updates bob task")
+	}
+	if bobAfterUpdate, err := application.Store.Get(ctx, pendingBob.ID); err != nil || bobAfterUpdate.Title != "Pending Bob Episode" {
+		t.Fatalf("bob task title mutated by unauthorized tasks/update: %+v err=%v", bobAfterUpdate, err)
 	}
 	if _, err := mcpsdk.CallCustomMethod[*TaskCancelParams, *TaskResult](ctx, aliceSession, "tasks/cancel", &TaskCancelParams{TaskID: pendingBob.ID}); err == nil {
 		t.Fatal("expected error when alice cancels bob pending task")
@@ -613,5 +624,46 @@ func TestMCPEpisodeAndChapterResourcesAndIsolation(t *testing.T) {
 		URI: "podcast://shows/alice/episodes/" + aliceEp.ID,
 	}); err == nil {
 		t.Fatal("expected error when default submitter reads alice episode resource")
+	}
+}
+
+type spyGetStore struct {
+	store.Store
+	getCalls int
+}
+
+func (s *spyGetStore) Get(ctx context.Context, id string) (*episode.Episode, error) {
+	s.getCalls++
+	return s.Store.Get(ctx, id)
+}
+
+func TestMCPResourceAuthorizesShowBeforeStoreLookup(t *testing.T) {
+	ctx := t.Context()
+	application, _ := testSession(t)
+	spy := &spyGetStore{Store: application.Store}
+	application.Store = spy
+	srv, err := NewServer(application)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	aliceSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RolePodcastSubmitter, PodcastID: "alice"}))
+	defSession := connectTaskClient(t, srv, auth.WithPrincipal(ctx, auth.Principal{Role: auth.RoleDefaultSubmitter}))
+
+	// Cross-tenant URI probes must fail authorization BEFORE calling Store.Get.
+	for _, tc := range []struct {
+		sess *mcpsdk.ClientSession
+		uri  string
+	}{
+		{aliceSession, "podcast://shows/bob/episodes/ep_probe_1"},
+		{aliceSession, "podcast://shows/default/episodes/ep_probe_2/transcript"},
+		{defSession, "podcast://shows/alice/episodes/ep_probe_3/chapters.json"},
+	} {
+		if _, err := tc.sess.ReadResource(ctx, &mcpsdk.ReadResourceParams{URI: tc.uri}); err == nil || !strings.Contains(err.Error(), "forbidden") {
+			t.Fatalf("ReadResource(%s): got err=%v, want forbidden", tc.uri, err)
+		}
+	}
+	if spy.getCalls != 0 {
+		t.Fatalf("cross-tenant resource probes hit Store.Get %d times, want 0", spy.getCalls)
 	}
 }

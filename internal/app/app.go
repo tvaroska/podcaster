@@ -1,7 +1,6 @@
 package app
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -81,15 +80,16 @@ func (e *DeferredEnqueueError) Unwrap() error { return e.Err }
 
 // App is the control-plane core shared by REST and MCP.
 type App struct {
-	Cfg      *config.Config
-	Store    store.Store
-	Storage  storage.Storage
-	Jobs     job.Dispatcher
-	Worker   *worker.Worker
-	Engine   tts.Engine
-	Log      *slog.Logger
-	closers  []io.Closer
-	localJob *job.LocalDispatcher
+	Cfg           *config.Config
+	Store         store.Store
+	Storage       storage.Storage
+	Jobs          job.Dispatcher
+	Worker        *worker.Worker
+	Engine        tts.Engine
+	MaxDispatches int
+	Log           *slog.Logger
+	closers       []io.Closer
+	localJob      *job.LocalDispatcher
 }
 
 func (a *App) logger() *slog.Logger {
@@ -115,7 +115,8 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 	in.VoiceID = strings.TrimSpace(in.VoiceID)
 	in.ImageURL = strings.TrimSpace(in.ImageURL)
 	in.Chapters = cleanChapters(in.Chapters)
-	if err := episode.ValidateCreate(in, a.Cfg.Limits(), a.Cfg.VoiceAllow); err != nil {
+	inlineData, inlineCT, err := episode.DecodeAndValidateCreate(in, a.Cfg.Limits(), a.Cfg.VoiceAllow)
+	if err != nil {
 		return nil, err
 	}
 	if in.VoiceID == "" {
@@ -132,37 +133,40 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 	}
 	now := time.Now().UTC()
 	ep := &episode.Episode{
-		ID:          episode.NewID(),
-		PodcastID:   in.PodcastID,
-		Title:       in.Title,
-		Description: in.Description,
-		ScriptText:  in.Content,
-		Category:    in.Category,
-		VoiceID:     in.VoiceID,
-		ImageURL:    in.ImageURL,
-		Chapters:    in.Chapters,
-		Status:      episode.StatusPending,
-		CreatedAt:   now,
+		ID:            episode.NewID(),
+		PodcastID:     in.PodcastID,
+		Title:         in.Title,
+		Description:   in.Description,
+		ScriptText:    in.Content,
+		Category:      in.Category,
+		VoiceID:       in.VoiceID,
+		ImageURL:      in.ImageURL,
+		Chapters:      in.Chapters,
+		Status:        episode.StatusPending,
+		DispatchCount: 1,
+		CreatedAt:     now,
 	}
-	if cover.IsInlineDataURI(ep.ImageURL) {
-		data, ct, err := cover.DecodeInlineDataURI(ep.ImageURL)
-		if err != nil {
-			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
+	coverStored := false
+	if len(inlineData) > 0 {
+		if err := a.putInlineCover(ctx, cover.EpisodeCoverKey(ep.ID), inlineData, inlineCT); err != nil {
+			return nil, fmt.Errorf("store episode cover: %w", err)
 		}
-		if a.Storage != nil {
-			if err := a.Storage.Put(ctx, cover.EpisodeCoverKey(ep.ID), bytes.NewReader(data), int64(len(data)), ct); err != nil {
-				return nil, fmt.Errorf("store episode cover: %w", err)
-			}
-		}
+		coverStored = a.Storage != nil
 		ep.ImageURL = a.baseURL() + ep.CoverPath()
 	}
 	if err := a.Store.Create(ctx, ep); err != nil {
+		if coverStored {
+			cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			_ = a.deleteCoverIfExists(cleanCtx, cover.EpisodeCoverKey(ep.ID))
+			cancel()
+		}
 		return nil, fmt.Errorf("persist episode: %w", err)
 	}
 	if err := a.Jobs.Enqueue(ctx, ep.ID); err != nil {
 		msg := enqueueFailurePrefix + err.Error()
 		ep.Status = episode.StatusPending
 		ep.ErrorMessage = msg
+		ep.DispatchCount = 0
 		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 		defer cancel()
 		var errSkipUpdate = errors.New("episode already transitioned")
@@ -171,6 +175,7 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 				return errSkipUpdate
 			}
 			cur.ErrorMessage = msg
+			cur.DispatchCount = 0
 			return nil
 		})
 		return ep, &DeferredEnqueueError{EpisodeID: ep.ID, Err: err}
@@ -209,28 +214,17 @@ func (a *App) UpdateEpisode(ctx context.Context, id string, in episode.UpdateInp
 	if a.Cfg != nil {
 		limits = a.Cfg.Limits()
 	}
-	if err := episode.ValidateUpdate(in, limits); err != nil {
+	inlineImageData, inlineImageCT, err := episode.DecodeAndValidateUpdate(in, limits)
+	if err != nil {
 		return nil, err
-	}
-	var inlineImageData []byte
-	var inlineImageCT string
-	if in.ImageURL != nil && cover.IsInlineDataURI(*in.ImageURL) {
-		data, ct, err := cover.DecodeInlineDataURI(*in.ImageURL)
-		if err != nil {
-			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
-		}
-		inlineImageData = data
-		inlineImageCT = ct
 	}
 	if len(inlineImageData) > 0 {
 		// Verify existence before writing cover bytes to storage.
 		if _, err := a.Store.Get(ctx, id); err != nil {
 			return nil, err
 		}
-		if a.Storage != nil {
-			if err := a.Storage.Put(ctx, cover.EpisodeCoverKey(id), bytes.NewReader(inlineImageData), int64(len(inlineImageData)), inlineImageCT); err != nil {
-				return nil, fmt.Errorf("store episode cover: %w", err)
-			}
+		if err := a.putInlineCover(ctx, cover.EpisodeCoverKey(id), inlineImageData, inlineImageCT); err != nil {
+			return nil, fmt.Errorf("store episode cover: %w", err)
 		}
 	}
 
@@ -262,8 +256,8 @@ func (a *App) UpdateEpisode(ctx context.Context, id string, in episode.UpdateInp
 		}
 		return nil, fmt.Errorf("update episode: %w", err)
 	}
-	if in.ImageURL != nil && len(inlineImageData) == 0 && a.Storage != nil && *in.ImageURL != a.baseURL()+ep.CoverPath() {
-		if derr := a.Storage.Delete(ctx, cover.EpisodeCoverKey(ep.ID)); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+	if in.ImageURL != nil && len(inlineImageData) == 0 {
+		if derr := a.deleteStaleCover(ctx, cover.EpisodeCoverKey(ep.ID), *in.ImageURL, a.baseURL()+ep.CoverPath()); derr != nil {
 			return nil, fmt.Errorf("delete episode cover: %w", derr)
 		}
 	}
@@ -347,7 +341,8 @@ func (a *App) CreatePodcast(ctx context.Context, in podcast.CreateInput) (*podca
 	in.ImageURL = strings.TrimSpace(in.ImageURL)
 	in.Password = strings.TrimSpace(in.Password)
 	in.Token = strings.TrimSpace(in.Token)
-	if err := podcast.ValidateCreate(in); err != nil {
+	inlineData, inlineCT, err := podcast.DecodeAndValidateCreate(in)
+	if err != nil {
 		return nil, err
 	}
 	password, token, err := podcast.NewSecrets()
@@ -382,20 +377,32 @@ func (a *App) CreatePodcast(ctx context.Context, in podcast.CreateInput) (*podca
 	if p.Description == "" && a.Cfg != nil {
 		p.Description = a.Cfg.PodcastDescription
 	}
-	if cover.IsInlineDataURI(p.ImageURL) {
-		data, ct, err := cover.DecodeInlineDataURI(p.ImageURL)
-		if err != nil {
-			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
-		}
+	hostedCoverURL := ""
+	if len(inlineData) > 0 {
+		hostedCoverURL = a.baseURL() + p.CoverPath()
+		// Persist the podcast row before writing cover bytes so a duplicate-slug 409
+		// can never overwrite an existing show's live artwork.
 		if a.Storage != nil {
-			if err := a.Storage.Put(ctx, cover.PodcastCoverKey(p.ID), bytes.NewReader(data), int64(len(data)), ct); err != nil {
-				return nil, fmt.Errorf("store podcast cover: %w", err)
-			}
+			p.ImageURL = ""
+		} else {
+			p.ImageURL = hostedCoverURL
 		}
-		p.ImageURL = a.baseURL() + p.CoverPath()
 	}
 	if err := a.Store.CreatePodcast(ctx, p); err != nil {
 		return nil, fmt.Errorf("persist podcast: %w", err)
+	}
+	if len(inlineData) > 0 && a.Storage != nil {
+		if err := a.putInlineCover(ctx, cover.PodcastCoverKey(p.ID), inlineData, inlineCT); err != nil {
+			return nil, fmt.Errorf("store podcast cover: %w", err)
+		}
+		updated, merr := a.Store.MutatePodcast(ctx, p.ID, func(cur *podcast.Podcast) error {
+			cur.ImageURL = hostedCoverURL
+			return nil
+		})
+		if merr != nil {
+			return nil, fmt.Errorf("update podcast cover url: %w", merr)
+		}
+		p = updated
 	}
 	a.logger().Info("podcast created", "podcast_id", p.ID)
 	return p, nil
@@ -423,28 +430,17 @@ func (a *App) UpdatePodcast(ctx context.Context, id string, in podcast.UpdateInp
 		s := strings.TrimSpace(*in.ImageURL)
 		in.ImageURL = &s
 	}
-	if err := podcast.ValidateUpdate(in); err != nil {
+	inlineImageData, inlineImageCT, err := podcast.DecodeAndValidateUpdate(in)
+	if err != nil {
 		return nil, err
-	}
-	var inlineImageData []byte
-	var inlineImageCT string
-	if in.ImageURL != nil && cover.IsInlineDataURI(*in.ImageURL) {
-		data, ct, err := cover.DecodeInlineDataURI(*in.ImageURL)
-		if err != nil {
-			return nil, &episode.ValidationError{Field: "image_url", Message: err.Error()}
-		}
-		inlineImageData = data
-		inlineImageCT = ct
 	}
 	if len(inlineImageData) > 0 {
 		// Verify existence before writing cover bytes to storage.
 		if _, err := a.Store.GetPodcast(ctx, id); err != nil {
 			return nil, err
 		}
-		if a.Storage != nil {
-			if err := a.Storage.Put(ctx, cover.PodcastCoverKey(id), bytes.NewReader(inlineImageData), int64(len(inlineImageData)), inlineImageCT); err != nil {
-				return nil, fmt.Errorf("store podcast cover: %w", err)
-			}
+		if err := a.putInlineCover(ctx, cover.PodcastCoverKey(id), inlineImageData, inlineImageCT); err != nil {
+			return nil, fmt.Errorf("store podcast cover: %w", err)
 		}
 	}
 	p, err := a.Store.MutatePodcast(ctx, id, func(p *podcast.Podcast) error {
@@ -472,8 +468,8 @@ func (a *App) UpdatePodcast(ctx context.Context, id string, in podcast.UpdateInp
 		}
 		return nil, fmt.Errorf("update podcast: %w", err)
 	}
-	if in.ImageURL != nil && len(inlineImageData) == 0 && a.Storage != nil && *in.ImageURL != a.baseURL()+p.CoverPath() {
-		if derr := a.Storage.Delete(ctx, cover.PodcastCoverKey(p.ID)); derr != nil && !errors.Is(derr, storage.ErrNotFound) {
+	if in.ImageURL != nil && len(inlineImageData) == 0 {
+		if derr := a.deleteStaleCover(ctx, cover.PodcastCoverKey(p.ID), *in.ImageURL, a.baseURL()+p.CoverPath()); derr != nil {
 			return nil, fmt.Errorf("delete podcast cover: %w", derr)
 		}
 	}
@@ -492,8 +488,9 @@ func (a *App) RotatePodcastCredentials(ctx context.Context, id string, opts podc
 	if err := podcast.ValidateRotate(opts); err != nil {
 		return nil, err
 	}
-	if !opts.RotateListener && !opts.RotateSubmitKey && opts.Password == "" && opts.Token == "" {
-		opts.RotateListener = true
+	rotateListener := opts.RotateListener != nil && *opts.RotateListener
+	if opts.RotateListener == nil && !opts.RotateSubmitKey && opts.Password == "" && opts.Token == "" {
+		rotateListener = true
 	}
 	var (
 		newPass string
@@ -501,7 +498,7 @@ func (a *App) RotatePodcastCredentials(ctx context.Context, id string, opts podc
 		newSK   string
 		err     error
 	)
-	if opts.RotateListener || opts.Password != "" || opts.Token != "" {
+	if rotateListener || opts.Password != "" || opts.Token != "" {
 		newPass, newTok, err = podcast.NewSecrets()
 		if err != nil {
 			return nil, fmt.Errorf("generate credentials: %w", err)
@@ -514,19 +511,19 @@ func (a *App) RotatePodcastCredentials(ctx context.Context, id string, opts podc
 		}
 	}
 	p, err := a.Store.MutatePodcast(ctx, id, func(p *podcast.Podcast) error {
-		if opts.RotateListener || opts.Password != "" || opts.Token != "" {
+		if rotateListener || opts.Password != "" || opts.Token != "" {
 			oldPassword := p.Password
 			passwordChanged := false
 			if opts.Password != "" {
 				passwordChanged = opts.Password != oldPassword
 				p.Password = opts.Password
-			} else if opts.RotateListener {
+			} else if rotateListener {
 				passwordChanged = true
 				p.Password = newPass
 			}
 			if opts.Token != "" {
 				p.Token = opts.Token
-			} else if opts.RotateListener || (passwordChanged && p.Token == oldPassword) {
+			} else if rotateListener || (passwordChanged && p.Token == oldPassword) {
 				p.Token = newTok
 			}
 		}
@@ -541,7 +538,7 @@ func (a *App) RotatePodcastCredentials(ctx context.Context, id string, opts podc
 		}
 		return nil, fmt.Errorf("update podcast: %w", err)
 	}
-	a.logger().Info("podcast credentials rotated", "podcast_id", p.ID, "rotate_listener", opts.RotateListener, "rotate_submit_key", opts.RotateSubmitKey)
+	a.logger().Info("podcast credentials rotated", "podcast_id", p.ID, "rotate_listener", rotateListener, "rotate_submit_key", opts.RotateSubmitKey)
 	return p, nil
 }
 
@@ -574,98 +571,6 @@ func (a *App) AuthenticateBearer(ctx context.Context, token string) (auth.Princi
 		return auth.Principal{}, false, nil
 	}
 	return auth.Principal{}, false, err
-}
-
-// Reconcile sweeps the store for stranded episodes across server restarts or worker crashes.
-// Episodes stuck in PROCESSING are reset to PENDING, and all PENDING episodes are re-enqueued.
-func (a *App) Reconcile(ctx context.Context) error {
-	log := a.logger()
-	if a.Store == nil {
-		return nil
-	}
-
-	var procCutoff, pendCutoff time.Time
-	if a.Cfg != nil && a.Cfg.JobBackend == config.BackendCloudRun {
-		timeout := a.Cfg.WorkerTimeout
-		if timeout <= 0 {
-			timeout = 30 * time.Minute
-		}
-		maxRetries := a.Cfg.WorkerMaxRetries
-		if maxRetries < 0 {
-			maxRetries = 0
-		}
-		now := time.Now().UTC()
-		procCutoff = now.Add(-time.Duration(maxRetries+1) * timeout)
-		pendCutoff = now.Add(-timeout)
-	}
-
-	// Recover episodes stuck in PROCESSING after (maxRetries+1) * WorkerTimeout since ClaimedAt.
-	procList, err := a.Store.List(ctx, episode.ListFilter{
-		Status: episode.StatusProcessing,
-		Limit:  100,
-	})
-	if err != nil {
-		log.Warn("reconcile: list PROCESSING episodes failed", "err", err)
-	} else {
-		for _, ep := range procList {
-			ref := ep.CreatedAt
-			if ep.ClaimedAt != nil && !ep.ClaimedAt.IsZero() {
-				ref = *ep.ClaimedAt
-			}
-			if !procCutoff.IsZero() && !ref.IsZero() && ref.After(procCutoff) {
-				continue
-			}
-			log.Info("reconcile: resetting stranded PROCESSING episode to PENDING", "episode_id", ep.ID)
-			_, casErr := a.Store.CompareAndSwapStatus(ctx, ep.ID, episode.StatusProcessing, episode.StatusPending)
-			if casErr != nil && !errors.Is(casErr, store.ErrConflict) {
-				log.Warn("reconcile: failed to reset PROCESSING episode", "episode_id", ep.ID, "err", casErr)
-			}
-		}
-	}
-
-	// Re-enqueue PENDING episodes that failed initial enqueue or outlived the staleness cutoff.
-	if a.Jobs != nil {
-		pendList, err := a.Store.List(ctx, episode.ListFilter{
-			Status: episode.StatusPending,
-			Limit:  100,
-		})
-		if err != nil {
-			log.Warn("reconcile: list PENDING episodes failed", "err", err)
-		} else {
-			for _, ep := range pendList {
-				deferred := strings.HasPrefix(ep.ErrorMessage, enqueueFailurePrefix)
-				ref := ep.CreatedAt
-				if ep.ClaimedAt != nil && !ep.ClaimedAt.IsZero() {
-					ref = *ep.ClaimedAt
-				}
-				if !deferred && !pendCutoff.IsZero() && !ref.IsZero() && ref.After(pendCutoff) {
-					continue
-				}
-				log.Info("reconcile: re-enqueueing PENDING episode", "episode_id", ep.ID, "deferred", deferred)
-				if qerr := a.Jobs.Enqueue(ctx, ep.ID); qerr != nil {
-					log.Warn("reconcile: failed to enqueue episode", "episode_id", ep.ID, "err", qerr)
-					continue
-				}
-				if deferred || !pendCutoff.IsZero() {
-					dispatchedAt := time.Now().UTC()
-					_, _ = a.Store.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
-						if cur.Status != episode.StatusPending {
-							return nil
-						}
-						if deferred && strings.HasPrefix(cur.ErrorMessage, enqueueFailurePrefix) {
-							cur.ErrorMessage = ""
-						}
-						// Stamp fresh window so subsequent periodic ticks do not double-dispatch before claim.
-						if !pendCutoff.IsZero() {
-							cur.ClaimedAt = &dispatchedAt
-						}
-						return nil
-					})
-				}
-			}
-		}
-	}
-	return nil
 }
 
 func (a *App) AddCloser(c io.Closer) {

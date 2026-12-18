@@ -41,7 +41,7 @@ type UpdateInput struct {
 
 // RotateOptions controls which credentials to rotate or update on a podcast.
 type RotateOptions struct {
-	RotateListener  bool   `json:"rotate_listener"`
+	RotateListener  *bool  `json:"rotate_listener,omitempty"`
 	RotateSubmitKey bool   `json:"rotate_submit_key"`
 	Password        string `json:"password,omitempty"`
 	Token           string `json:"token,omitempty"`

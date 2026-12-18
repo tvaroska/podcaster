@@ -17,9 +17,11 @@ import (
 // MaxInlineImageBytes is the maximum decoded byte size of an inline data:image/* cover (5 MiB).
 const MaxInlineImageBytes = 5 << 20 // 5 MiB
 
-// IsInlineDataURI reports whether s is a data:image/... URI.
+// IsInlineDataURI reports whether s is a data:image/... URI without copying the payload.
 func IsInlineDataURI(s string) bool {
-	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(s)), "data:image/")
+	s = strings.TrimSpace(s)
+	const prefix = "data:image/"
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // DecodeInlineDataURI parses and validates a data:image/(png|jpeg);base64,<payload> URI.
@@ -43,17 +45,35 @@ func DecodeInlineDataURI(raw string) (data []byte, contentType string, err error
 	default:
 		return nil, "", errors.New("inline image media type must be image/png or image/jpeg")
 	}
-	cleaned := strings.Map(func(r rune) rune {
-		if r == ' ' || r == '\n' || r == '\r' || r == '\t' {
-			return -1
+	// Count non-whitespace bytes before allocating so oversize payloads fail with zero copy.
+	cleanLen := 0
+	hasWS := false
+	for i := 0; i < len(payload); i++ {
+		switch payload[i] {
+		case ' ', '\n', '\r', '\t':
+			hasWS = true
+		default:
+			cleanLen++
 		}
-		return r
-	}, payload)
-	if cleaned == "" {
+	}
+	if cleanLen == 0 {
 		return nil, "", errors.New("inline image base64 payload is empty")
 	}
-	if base64.StdEncoding.DecodedLen(len(cleaned)) > MaxInlineImageBytes+4 {
+	if base64.StdEncoding.DecodedLen(cleanLen) > MaxInlineImageBytes+4 {
 		return nil, "", fmt.Errorf("inline image exceeds maximum size of %d bytes", MaxInlineImageBytes)
+	}
+	cleaned := payload
+	if hasWS {
+		var b strings.Builder
+		b.Grow(cleanLen)
+		for i := 0; i < len(payload); i++ {
+			switch payload[i] {
+			case ' ', '\n', '\r', '\t':
+			default:
+				b.WriteByte(payload[i])
+			}
+		}
+		cleaned = b.String()
 	}
 	decoded, err := base64.StdEncoding.DecodeString(cleaned)
 	if err != nil {

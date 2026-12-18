@@ -705,9 +705,33 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		t.Fatalf("expected auto-scoped podcast_id=alice, got %q", aliceEp2.PodcastID)
 	}
 
-	// Can GET /v1/podcasts/alice, GET /v1/episodes (auto-scoped to alice), and GET /v1/episodes/{aliceEp}
-	if rr := callWithKey(aliceSubmitKey, http.MethodGet, "/v1/podcasts/alice", ""); rr.Code != http.StatusOK {
-		t.Fatalf("alice submit_key get /v1/podcasts/alice: %d %s", rr.Code, rr.Body.String())
+	// Can GET /v1/podcasts/alice (with secrets redacted for submit_key), GET /v1/episodes, and GET /v1/episodes/{aliceEp}
+	aliceGetRR := callWithKey(aliceSubmitKey, http.MethodGet, "/v1/podcasts/alice", "")
+	if aliceGetRR.Code != http.StatusOK {
+		t.Fatalf("alice submit_key get /v1/podcasts/alice: %d %s", aliceGetRR.Code, aliceGetRR.Body.String())
+	}
+	var aliceGetBody map[string]any
+	if err := json.Unmarshal(aliceGetRR.Body.Bytes(), &aliceGetBody); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := aliceGetBody[secretField]; leaked {
+			t.Fatalf("GET /v1/podcasts/alice leaked %q to RolePodcastSubmitter: %+v", secretField, aliceGetBody)
+		}
+	}
+	// PATCH /v1/podcasts/alice with submit_key also redacts secrets.
+	alicePatchRR := callWithKey(aliceSubmitKey, http.MethodPatch, "/v1/podcasts/alice", `{"title":"Alice Updated"}`)
+	if alicePatchRR.Code != http.StatusOK {
+		t.Fatalf("alice submit_key patch /v1/podcasts/alice: %d %s", alicePatchRR.Code, alicePatchRR.Body.String())
+	}
+	var alicePatchBody map[string]any
+	if err := json.Unmarshal(alicePatchRR.Body.Bytes(), &alicePatchBody); err != nil {
+		t.Fatal(err)
+	}
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := alicePatchBody[secretField]; leaked {
+			t.Fatalf("PATCH /v1/podcasts/alice leaked %q to RolePodcastSubmitter: %+v", secretField, alicePatchBody)
+		}
 	}
 	if rr := callWithKey(aliceSubmitKey, http.MethodGet, "/v1/episodes/"+aliceEp2.EpisodeID, ""); rr.Code != http.StatusOK {
 		t.Fatalf("alice submit_key get alice episode: %d %s", rr.Code, rr.Body.String())
@@ -752,8 +776,14 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 	if rr := callWithKey(aliceSubmitKey, http.MethodGet, "/v1/episodes/"+defEp.EpisodeID, ""); rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when alice submit_key gets default episode, got %d", rr.Code)
 	}
+	if rr := callWithKey(aliceSubmitKey, http.MethodPatch, "/v1/episodes/"+defEp.EpisodeID, `{"title":"Hijacked"}`); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when alice submit_key patches default episode, got %d", rr.Code)
+	}
 	if rr := callWithKey("default-submit-key", http.MethodGet, "/v1/episodes/"+aliceEp2.EpisodeID, ""); rr.Code != http.StatusForbidden {
 		t.Fatalf("expected 403 when default-submit-key gets alice episode, got %d", rr.Code)
+	}
+	if rr := callWithKey("default-submit-key", http.MethodPatch, "/v1/episodes/"+aliceEp2.EpisodeID, `{"title":"Hijacked"}`); rr.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 when default-submit-key patches alice episode, got %d", rr.Code)
 	}
 	// Default submitter listing /v1/episodes must see only default-feed episodes (SG-7).
 	defListRR := callWithKey("default-submit-key", http.MethodGet, "/v1/episodes", "")
@@ -791,7 +821,24 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 		}
 	}
 
-	// Listener credential rotation via POST /v1/podcasts/alice/rotate
+	// RolePodcastSubmitter cannot rotate submit_key or set custom listener password/token (403).
+	for _, body := range []string{
+		`{"rotate_submit_key":true}`,
+		`{"password":"custom-password-1"}`,
+		`{"token":"custom-token-1234"}`,
+	} {
+		if rr := callWithKey(aliceSubmitKey, http.MethodPost, "/v1/podcasts/alice/rotate", body); rr.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 when submit_key sends %s to rotate, got %d %s", body, rr.Code, rr.Body.String())
+		}
+	}
+
+	// Explicit rotate_listener=false no-op returns 422 without rotating.
+	if rr := callWithKey("super-admin-key", http.MethodPost, "/v1/podcasts/alice/rotate", `{"rotate_listener":false}`); rr.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on explicit rotate_listener=false, got %d %s", rr.Code, rr.Body.String())
+	}
+
+	// Listener credential rotation via POST /v1/podcasts/alice/rotate by submit_key succeeds
+	// (revoking old listener creds) while redacting the new plaintext secrets from the response.
 	rotRR := callWithKey(aliceSubmitKey, http.MethodPost, "/v1/podcasts/alice/rotate", "")
 	if rotRR.Code != http.StatusOK {
 		t.Fatalf("rotate alice: %d %s", rotRR.Code, rotRR.Body.String())
@@ -800,9 +847,24 @@ func TestThreeTierKeysAndRotation(t *testing.T) {
 	if err := json.Unmarshal(rotRR.Body.Bytes(), &rotated); err != nil {
 		t.Fatal(err)
 	}
-	newPass, _ := rotated["password"].(string)
-	newTok, _ := rotated["token"].(string)
-	newSubmitKey, _ := rotated["submit_key"].(string)
+	for _, secretField := range []string{"password", "token", "submit_key", "subscribe_url"} {
+		if _, leaked := rotated[secretField]; leaked {
+			t.Fatalf("POST /v1/podcasts/alice/rotate leaked %q to RolePodcastSubmitter: %+v", secretField, rotated)
+		}
+	}
+
+	// Admin reads the newly rotated credentials to verify feed auth switched over.
+	adminGetRR := callWithKey("super-admin-key", http.MethodGet, "/v1/podcasts/alice", "")
+	if adminGetRR.Code != http.StatusOK {
+		t.Fatalf("admin get alice: %d %s", adminGetRR.Code, adminGetRR.Body.String())
+	}
+	var adminAlice map[string]any
+	if err := json.Unmarshal(adminGetRR.Body.Bytes(), &adminAlice); err != nil {
+		t.Fatal(err)
+	}
+	newPass, _ := adminAlice["password"].(string)
+	newTok, _ := adminAlice["token"].(string)
+	newSubmitKey, _ := adminAlice["submit_key"].(string)
 	if newPass == "" || newPass == alicePass {
 		t.Fatalf("expected rotated password, old=%q new=%q", alicePass, newPass)
 	}

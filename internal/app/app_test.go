@@ -12,7 +12,9 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -27,11 +29,14 @@ import (
 )
 
 type spyDispatcher struct {
+	mu       sync.Mutex
 	enqueued []string
 	err      error
 }
 
 func (d *spyDispatcher) Enqueue(_ context.Context, episodeID string) error {
+	d.mu.Lock()
+	defer d.mu.Unlock()
 	if d.err != nil {
 		return d.err
 	}
@@ -951,8 +956,9 @@ func TestPodcastPatchKeepsConcurrentRotation(t *testing.T) {
 	}
 	// Simulate an overlapping RotatePodcastCredentials occurring while UpdatePodcast uploads cover bytes.
 	hooked.onPut = func(string) {
+		yes := true
 		rotated, rotErr = a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{
-			RotateListener:  true,
+			RotateListener:  &yes,
 			RotateSubmitKey: true,
 		})
 	}
@@ -1043,5 +1049,342 @@ func TestAuthenticateBearerSkipsStoreOnMalformedTokens(t *testing.T) {
 	}
 	if spy.lookupCalls != 2 {
 		t.Fatalf("expected 2 total store lookups, got %d", spy.lookupCalls)
+	}
+}
+
+func TestDuplicateCreatePodcastPreservesExistingCover(t *testing.T) {
+	ctx := t.Context()
+	dir := t.TempDir()
+	st, err := store.OpenSQLite(filepath.Join(dir, "dup_cover.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+	blob, err := storage.OpenLocal(filepath.Join(dir, "data"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	a := &App{
+		Cfg:     &config.Config{PublicBaseURL: "http://podcast.example.com"},
+		Store:   st,
+		Storage: blob,
+		Jobs:    &spyDispatcher{},
+		Log:     slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	origPNG, origURI := makeTestPNG(t, color.RGBA{R: 200, A: 255})
+	_, attackerURI := makeTestPNG(t, color.RGBA{B: 200, A: 255})
+
+	if _, err := a.CreatePodcast(ctx, podcast.CreateInput{
+		ID:       "alice",
+		Title:    "Alice Original",
+		ImageURL: origURI,
+	}); err != nil {
+		t.Fatalf("initial CreatePodcast: %v", err)
+	}
+
+	if _, err := a.CreatePodcast(ctx, podcast.CreateInput{
+		ID:       "alice",
+		Title:    "Alice Duplicate",
+		ImageURL: attackerURI,
+	}); !errors.Is(err, store.ErrAlreadyExists) {
+		t.Fatalf("duplicate CreatePodcast: got %v, want store.ErrAlreadyExists", err)
+	}
+
+	rc, err := blob.Open(ctx, cover.PodcastCoverKey("alice"))
+	if err != nil {
+		t.Fatalf("Open existing cover: %v", err)
+	}
+	got, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(got, origPNG) {
+		t.Fatal("duplicate CreatePodcast overwrote existing podcast cover bytes")
+	}
+}
+
+func TestReconcilePaginatesPast100AndConcurrentLeaseIsAtomic(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "paginate.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	stale := now.Add(-2 * time.Hour)
+	recent := now.Add(-1 * time.Minute)
+
+	// Seed 105 recent PROCESSING rows (newer) and 5 stale PROCESSING rows (older)
+	// so the stale rows sit past the 100-row first page.
+	for i := 0; i < 105; i++ {
+		c := recent
+		ep := &episode.Episode{
+			ID:         "ep_recent_" + strconv.Itoa(i),
+			Title:      "Recent",
+			ScriptText: "Active synthesis.",
+			Status:     episode.StatusProcessing,
+			CreatedAt:  recent.Add(time.Duration(i) * time.Millisecond),
+			ClaimedAt:  &c,
+		}
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		c := stale
+		ep := &episode.Episode{
+			ID:         "ep_stale_" + strconv.Itoa(i),
+			Title:      "Stale",
+			ScriptText: "Stranded past page 1.",
+			Status:     episode.StatusProcessing,
+			CreatedAt:  stale.Add(time.Duration(i) * time.Millisecond),
+			ClaimedAt:  &c,
+		}
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seed 105 recent PENDING rows and 3 stale PENDING rows behind them.
+	for i := 0; i < 105; i++ {
+		ep := &episode.Episode{
+			ID:         "ep_pend_recent_" + strconv.Itoa(i),
+			Title:      "Recent Pend",
+			ScriptText: "Just created.",
+			Status:     episode.StatusPending,
+			CreatedAt:  recent.Add(time.Duration(i) * time.Millisecond),
+		}
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		ep := &episode.Episode{
+			ID:         "ep_pend_stale_" + strconv.Itoa(i),
+			Title:      "Stale Pend",
+			ScriptText: "Stranded pending past page 1.",
+			Status:     episode.StatusPending,
+			CreatedAt:  stale.Add(time.Duration(i) * time.Millisecond),
+		}
+		if err := st.Create(ctx, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	disp := &spyDispatcher{}
+	a := &App{
+		Cfg: &config.Config{
+			JobBackend:       config.BackendCloudRun,
+			WorkerTimeout:    15 * time.Minute,
+			WorkerMaxRetries: 1,
+		},
+		Store: st,
+		Jobs:  disp,
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	// Run 4 concurrent Reconcile sweeps; each stale episode must be dispatched exactly once.
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := a.Reconcile(ctx); err != nil {
+				t.Errorf("concurrent Reconcile: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	if len(disp.enqueued) != 8 {
+		t.Fatalf("expected exactly 8 stale episodes dispatched once across concurrent sweeps, got %d: %v", len(disp.enqueued), disp.enqueued)
+	}
+	counts := map[string]int{}
+	for _, id := range disp.enqueued {
+		counts[id]++
+		if counts[id] > 1 {
+			t.Fatalf("episode %s was double-dispatched: %v", id, disp.enqueued)
+		}
+	}
+	for i := 0; i < 5; i++ {
+		id := "ep_stale_" + strconv.Itoa(i)
+		if counts[id] != 1 {
+			t.Fatalf("stale PROCESSING episode %s missing from dispatches: %v", id, counts)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		id := "ep_pend_stale_" + strconv.Itoa(i)
+		if counts[id] != 1 {
+			t.Fatalf("stale PENDING episode %s missing from dispatches: %v", id, counts)
+		}
+	}
+}
+
+func TestReconcileFailsEpisodeAfterDispatchLimit(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "limit.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	now := time.Now().UTC()
+	stale := now.Add(-2 * time.Hour)
+
+	// 1. Episode created normally (DispatchCount=1) that repeatedly gets stuck in PROCESSING.
+	disp := &spyDispatcher{}
+	a := &App{
+		Cfg: &config.Config{
+			JobBackend:       config.BackendCloudRun,
+			WorkerTimeout:    15 * time.Minute,
+			WorkerMaxRetries: 1,
+			DefaultVoice:     config.DefaultVoice,
+			MinContentLength: 5,
+			MaxContentLength: 1000,
+			MaxTitleLength:   100,
+		},
+		Store:         st,
+		Jobs:          disp,
+		MaxDispatches: 3,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+
+	ep, err := a.CreateEpisode(ctx, episode.CreateInput{
+		Title:   "Crash Loop",
+		Content: "Text that triggers OOM on every worker run.",
+	})
+	if err != nil {
+		t.Fatalf("CreateEpisode: %v", err)
+	}
+	if ep.DispatchCount != 1 {
+		t.Fatalf("initial DispatchCount=%d, want 1", ep.DispatchCount)
+	}
+
+	// Simulate two stranded PROCESSING crashes (dispatches #2 and #3), then a 3rd crash exceeding cap.
+	for cycle := 2; cycle <= 3; cycle++ {
+		_, err = st.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
+			cur.Status = episode.StatusProcessing
+			c := stale
+			cur.ClaimedAt = &c
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := a.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile cycle %d: %v", cycle, err)
+		}
+		got, _ := st.Get(ctx, ep.ID)
+		if got.Status != episode.StatusPending || got.DispatchCount != cycle {
+			t.Fatalf("cycle %d: got status=%s dispatch_count=%d, want PENDING/%d", cycle, got.Status, got.DispatchCount, cycle)
+		}
+	}
+
+	// Third execution also crashes in PROCESSING; next Reconcile must mark terminal FAILED with no new Enqueue.
+	enqueuedBefore := len(disp.enqueued)
+	_, err = st.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
+		cur.Status = episode.StatusProcessing
+		c := stale
+		cur.ClaimedAt = &c
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Reconcile(ctx); err != nil {
+		t.Fatalf("final Reconcile: %v", err)
+	}
+	final, _ := st.Get(ctx, ep.ID)
+	if final.Status != episode.StatusFailed || !strings.Contains(final.ErrorMessage, "exceeded maximum synthesis dispatch attempts (3)") {
+		t.Fatalf("expected terminal FAILED after dispatch limit, got %+v", final)
+	}
+	if len(disp.enqueued) != enqueuedBefore {
+		t.Fatalf("expected no further dispatches after limit, got %d -> %d", enqueuedBefore, len(disp.enqueued))
+	}
+
+	// 2. Episode whose Enqueue fails permanently also terminates in FAILED after MaxDispatches.
+	dispFail := &spyDispatcher{err: errors.New("quota permanently exhausted")}
+	aFail := &App{
+		Cfg:           a.Cfg,
+		Store:         st,
+		Jobs:          dispFail,
+		MaxDispatches: 2,
+		Log:           slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	epDef, err := aFail.CreateEpisode(ctx, episode.CreateInput{
+		Title:   "Permanent Enqueue Failure",
+		Content: "Will fail enqueue on every reconcile tick.",
+	})
+	var de *DeferredEnqueueError
+	if !errors.As(err, &de) {
+		t.Fatalf("expected DeferredEnqueueError, got %v", err)
+	}
+	if epDef.DispatchCount != 0 {
+		t.Fatalf("deferred create DispatchCount=%d, want 0", epDef.DispatchCount)
+	}
+	for tick := 1; tick <= 2; tick++ {
+		if err := aFail.Reconcile(ctx); err != nil {
+			t.Fatalf("Reconcile deferred tick %d: %v", tick, err)
+		}
+		got, _ := st.Get(ctx, epDef.ID)
+		if got.Status != episode.StatusPending || got.DispatchCount != tick {
+			t.Fatalf("deferred tick %d: got status=%s count=%d, want PENDING/%d", tick, got.Status, got.DispatchCount, tick)
+		}
+	}
+	if err := aFail.Reconcile(ctx); err != nil {
+		t.Fatalf("Reconcile deferred cap tick: %v", err)
+	}
+	gotDef, _ := st.Get(ctx, epDef.ID)
+	if gotDef.Status != episode.StatusFailed || !strings.Contains(gotDef.ErrorMessage, "exceeded maximum synthesis dispatch attempts (2)") {
+		t.Fatalf("expected deferred episode to terminate FAILED, got %+v", gotDef)
+	}
+}
+
+func TestRotatePodcastRejectsExplicitNoOp(t *testing.T) {
+	ctx := t.Context()
+	st, err := store.OpenSQLite(filepath.Join(t.TempDir(), "rot_noop.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	a := &App{
+		Cfg:   &config.Config{},
+		Store: st,
+		Jobs:  &spyDispatcher{},
+		Log:   slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+	orig, err := a.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice"})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	no := false
+	_, err = a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{RotateListener: &no})
+	var ve *episode.ValidationError
+	if !errors.As(err, &ve) || ve.Field != "rotate_listener" {
+		t.Fatalf("expected rotate_listener ValidationError on explicit false, got %v", err)
+	}
+	afterNoOp, _ := st.GetPodcast(ctx, "alice")
+	if afterNoOp.Password != orig.Password || afterNoOp.Token != orig.Token || afterNoOp.SubmitKey != orig.SubmitKey {
+		t.Fatal("explicit rotate_listener=false mutated stored credentials")
+	}
+
+	// Explicit rotate_listener=false paired with rotate_submit_key=true rotates only submit_key.
+	onlySubmit, err := a.RotatePodcastCredentials(ctx, "alice", podcast.RotateOptions{
+		RotateListener:  &no,
+		RotateSubmitKey: true,
+	})
+	if err != nil {
+		t.Fatalf("rotate_submit_key with rotate_listener=false failed: %v", err)
+	}
+	if onlySubmit.Password != orig.Password || onlySubmit.Token != orig.Token {
+		t.Fatal("rotate_listener=false unexpectedly rotated listener credentials")
+	}
+	if onlySubmit.SubmitKey == orig.SubmitKey {
+		t.Fatal("expected submit_key to rotate")
 	}
 }

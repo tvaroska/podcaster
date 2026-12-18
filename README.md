@@ -91,7 +91,7 @@ make smoke
 
 Creating a show requires the **Super Key** (`ADMIN_API_KEY`, or `AGENT_API_KEY` when `ADMIN_API_KEY` is unset). Each show returns two separate sets of credentials:
 
-- **Per-User Submit Key (`submit_key`)**: A Bearer token scoped to publishing and updating episodes (`PATCH /v1/episodes/{ep}`), checking episode status, viewing (`GET /v1/podcasts/{id}`) and updating (`PATCH /v1/podcasts/{id}`) the show's metadata, and rotating listening credentials for that show only. It cannot create or list other shows (`403`) and cannot read the RSS feed or MP3s.
+- **Per-User Submit Key (`submit_key`)**: A Bearer token scoped to publishing and updating episodes (`PATCH /v1/episodes/{ep}`), checking episode status, viewing (`GET /v1/podcasts/{id}`) and updating (`PATCH /v1/podcasts/{id}`) the show's non-secret metadata, and triggering random listener credential rotation for that show only (plaintext listener secrets are redacted from responses and rotating `submit_key` or setting custom listener credentials requires the Super Key). It cannot create or list other shows (`403`) and cannot read the RSS feed or MP3s.
 - **Per-User Listening Key (`username`, `password`, `token`, `subscribe_url`)**: Used by the listener's podcast app to fetch `/p/{id}/podcast.xml`, `/p/{id}/audio/*`, and `/p/{id}/episodes/{ep}/chapters.json`.
 
 ```bash
@@ -101,7 +101,7 @@ curl -sS -X POST http://localhost:8080/v1/podcasts \
   -d '{"id":"alice","title":"Alice Briefing","description":"Private updates for Alice","image_url":"https://example.com/alice-cover.png"}'
 ```
 
-Response includes `submit_key`, `username`, `password`, `token`, `feed_url`, and `subscribe_url`. Store the credentials; they are also in the metadata store (SQLite / Firestore) and can be retrieved again with `GET /v1/podcasts/alice`. You can update a show's `title`, `description`, `author`, or `image_url` at any time via `PATCH /v1/podcasts/alice` (or MCP `update_podcast`).
+Response includes `submit_key`, `username`, `password`, `token`, `feed_url`, and `subscribe_url`. Store the credentials; they are also in the metadata store (SQLite / Firestore) and can be retrieved again with the Super Key via `GET /v1/podcasts/alice` (`submit_key` callers receive non-secret metadata only). You can update a show's `title`, `description`, `author`, or `image_url` at any time via `PATCH /v1/podcasts/alice` (or MCP `update_podcast`).
 
 Publish only to that feed (using the show's `submit_key` or the Super Key), optionally including episode show notes (`description`), per-episode artwork (`image_url`), and chapter markers (`chapters`):
 
@@ -184,11 +184,11 @@ In production, use `https://YOUR_SERVICE/mcp` and the real `ADMIN_API_KEY`, `AGE
 
 | Tool | What |
 | --- | --- |
-| `create_podcast` | Create a private show (requires Super Key), with optional `description`, `author`, and custom `image_url`. Returns `submit_key`, `username`, `password`, `token`, `feed_url`, `subscribe_url`. |
-| `update_podcast` | Update a show's `title`, `description`, `author`, and/or `image_url` (callable with Super Key or that show's `submit_key`). |
+| `create_podcast` | Create a private show (requires Super Key), with optional `description`, `author`, `image_url`, and custom `password`/`token`. Returns `submit_key`, `username`, `password`, `token`, `feed_url`, `subscribe_url`. |
+| `update_podcast` | Update a show's `title`, `description`, `author`, and/or `image_url` (callable with Super Key or that show's `submit_key`; secrets returned to Super Key only). |
 | `list_podcasts` | List all private shows and their credentials/subscribe URLs (requires Super Key). |
-| `get_podcast` | Retrieve metadata, credentials (`submit_key`, `password`, `token`), and subscribe URL for a private show by slug. |
-| `rotate_podcast_credentials` | Rotate a show's listener `password`/`token` (default) and/or `submit_key`, returning the new `subscribe_url`. |
+| `get_podcast` | Retrieve metadata and `feed_url` for a private show by slug (secrets `submit_key`, `password`, `token`, `subscribe_url` returned to Super Key only). |
+| `rotate_podcast_credentials` | Rotate a show's listener `password`/`token` (default) and/or `submit_key` (Super Key only for `rotate_submit_key` or custom `password`/`token`; rotated secrets returned to Super Key only). |
 | `publish_agent_update` | Queue an episode with optional `description` (show notes), `image_url` (episode icon), `chapters`, and `podcast_id` (empty = default feed, or the scoped show when using a `submit_key`). |
 | `update_episode` | Update an existing episode's `title`, `description`, `category`, `image_url`, and/or `chapters`. |
 | `get_episode_status` | `QUEUED` → `PROCESSING` → `READY` or `FAILED` (plus `description`, `image_url`, and `chapters`). |

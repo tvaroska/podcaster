@@ -17,6 +17,7 @@ const (
 	DefaultMaxContentLength      = 100_000
 	DefaultMaxTitleLength        = 200
 	DefaultMaxCancelReasonLength = 500
+	DefaultMaxChapters           = 500
 )
 
 // Limits holds payload validation bounds. Zero values fall back to defaults.
@@ -74,6 +75,13 @@ func (e *ValidationError) Unwrap() error {
 // ValidateCreate checks a create payload. voiceAllow is an optional allow-list;
 // an empty allow-list means any non-empty voice_id (or none) is accepted.
 func ValidateCreate(in CreateInput, limits Limits, voiceAllow []string) error {
+	_, _, err := DecodeAndValidateCreate(in, limits, voiceAllow)
+	return err
+}
+
+// DecodeAndValidateCreate validates in and decodes any inline image_url once
+// so callers do not decode multi-megabyte data URIs a second time.
+func DecodeAndValidateCreate(in CreateInput, limits Limits, voiceAllow []string) ([]byte, string, error) {
 	limits = limits.withDefaults()
 	in.Title = strings.TrimSpace(in.Title)
 	in.Content = strings.TrimSpace(in.Content)
@@ -81,107 +89,125 @@ func ValidateCreate(in CreateInput, limits Limits, voiceAllow []string) error {
 	in.VoiceID = strings.TrimSpace(in.VoiceID)
 
 	if in.Title == "" {
-		return &ValidationError{Field: "title", Message: "title is required"}
+		return nil, "", &ValidationError{Field: "title", Message: "title is required"}
 	}
 	if utf8.RuneCountInString(in.Title) > limits.MaxTitleLength {
-		return &ValidationError{Field: "title", Message: fmt.Sprintf("title must be at most %d characters", limits.MaxTitleLength)}
+		return nil, "", &ValidationError{Field: "title", Message: fmt.Sprintf("title must be at most %d characters", limits.MaxTitleLength)}
 	}
 	if !utf8.ValidString(in.Title) {
-		return &ValidationError{Field: "title", Message: "title must be valid UTF-8"}
+		return nil, "", &ValidationError{Field: "title", Message: "title must be valid UTF-8"}
 	}
 
 	n := utf8.RuneCountInString(in.Content)
 	if n < limits.MinContentLength {
-		return &ValidationError{Field: "content", Message: fmt.Sprintf("content must be at least %d characters", limits.MinContentLength)}
+		return nil, "", &ValidationError{Field: "content", Message: fmt.Sprintf("content must be at least %d characters", limits.MinContentLength)}
 	}
 	if n > limits.MaxContentLength {
-		return &ValidationError{Field: "content", Message: fmt.Sprintf("content must be at most %d characters", limits.MaxContentLength)}
+		return nil, "", &ValidationError{Field: "content", Message: fmt.Sprintf("content must be at most %d characters", limits.MaxContentLength)}
 	}
 	if !utf8.ValidString(in.Content) {
-		return &ValidationError{Field: "content", Message: "content must be valid UTF-8"}
+		return nil, "", &ValidationError{Field: "content", Message: "content must be valid UTF-8"}
 	}
 
 	if !utf8.ValidString(in.Category) {
-		return &ValidationError{Field: "category", Message: "category must be valid UTF-8"}
+		return nil, "", &ValidationError{Field: "category", Message: "category must be valid UTF-8"}
 	}
 	if utf8.RuneCountInString(in.Category) > limits.MaxTitleLength {
-		return &ValidationError{Field: "category", Message: fmt.Sprintf("category must be at most %d characters", limits.MaxTitleLength)}
+		return nil, "", &ValidationError{Field: "category", Message: fmt.Sprintf("category must be at most %d characters", limits.MaxTitleLength)}
 	}
 
 	if !utf8.ValidString(in.VoiceID) {
-		return &ValidationError{Field: "voice_id", Message: "voice_id must be valid UTF-8"}
+		return nil, "", &ValidationError{Field: "voice_id", Message: "voice_id must be valid UTF-8"}
 	}
 	if utf8.RuneCountInString(in.VoiceID) > limits.MaxTitleLength {
-		return &ValidationError{Field: "voice_id", Message: fmt.Sprintf("voice_id must be at most %d characters", limits.MaxTitleLength)}
+		return nil, "", &ValidationError{Field: "voice_id", Message: fmt.Sprintf("voice_id must be at most %d characters", limits.MaxTitleLength)}
 	}
 	if in.VoiceID != "" {
 		if strings.Contains(in.VoiceID, "..") || strings.ContainsAny(in.VoiceID, `/\`) {
-			return &ValidationError{Field: "voice_id", Message: "voice_id must not contain path separators or traversal"}
+			return nil, "", &ValidationError{Field: "voice_id", Message: "voice_id must not contain path separators or traversal"}
 		}
 		if len(voiceAllow) > 0 && !isVoiceAllowed(in.VoiceID, voiceAllow) {
-			return &ValidationError{Field: "voice_id", Message: "voice_id is not in the configured allow-list"}
+			return nil, "", &ValidationError{Field: "voice_id", Message: "voice_id is not in the configured allow-list"}
 		}
 	}
 
 	if err := validateDescription(in.Description, limits); err != nil {
-		return err
+		return nil, "", err
 	}
+	var (
+		inlineData []byte
+		inlineCT   string
+	)
 	if in.ImageURL != "" {
-		if err := validateHTTPURL("image_url", in.ImageURL); err != nil {
-			return err
+		var err error
+		inlineData, inlineCT, err = validateImageURL("image_url", in.ImageURL)
+		if err != nil {
+			return nil, "", err
 		}
 	}
 	if err := validateChapters(in.Chapters, limits); err != nil {
-		return err
+		return nil, "", err
 	}
-	return nil
+	return inlineData, inlineCT, nil
 }
 
 // ValidateUpdate checks an episode metadata update payload.
 func ValidateUpdate(in UpdateInput, limits Limits) error {
+	_, _, err := DecodeAndValidateUpdate(in, limits)
+	return err
+}
+
+// DecodeAndValidateUpdate validates in and decodes any inline image_url once.
+func DecodeAndValidateUpdate(in UpdateInput, limits Limits) ([]byte, string, error) {
 	limits = limits.withDefaults()
 	if in.Title != nil {
 		title := strings.TrimSpace(*in.Title)
 		if title == "" {
-			return &ValidationError{Field: "title", Message: "title is required"}
+			return nil, "", &ValidationError{Field: "title", Message: "title is required"}
 		}
 		if utf8.RuneCountInString(title) > limits.MaxTitleLength {
-			return &ValidationError{Field: "title", Message: fmt.Sprintf("title must be at most %d characters", limits.MaxTitleLength)}
+			return nil, "", &ValidationError{Field: "title", Message: fmt.Sprintf("title must be at most %d characters", limits.MaxTitleLength)}
 		}
 		if !utf8.ValidString(title) {
-			return &ValidationError{Field: "title", Message: "title must be valid UTF-8"}
+			return nil, "", &ValidationError{Field: "title", Message: "title must be valid UTF-8"}
 		}
 	}
 	if in.Description != nil {
 		if err := validateDescription(*in.Description, limits); err != nil {
-			return err
+			return nil, "", err
 		}
 	}
 	if in.Category != nil {
 		cat := strings.TrimSpace(*in.Category)
 		if !utf8.ValidString(cat) {
-			return &ValidationError{Field: "category", Message: "category must be valid UTF-8"}
+			return nil, "", &ValidationError{Field: "category", Message: "category must be valid UTF-8"}
 		}
 		if utf8.RuneCountInString(cat) > limits.MaxTitleLength {
-			return &ValidationError{Field: "category", Message: fmt.Sprintf("category must be at most %d characters", limits.MaxTitleLength)}
+			return nil, "", &ValidationError{Field: "category", Message: fmt.Sprintf("category must be at most %d characters", limits.MaxTitleLength)}
 		}
 	}
+	var (
+		inlineData []byte
+		inlineCT   string
+	)
 	if in.ImageURL != nil {
 		if !utf8.ValidString(*in.ImageURL) {
-			return &ValidationError{Field: "image_url", Message: "image_url must be valid UTF-8"}
+			return nil, "", &ValidationError{Field: "image_url", Message: "image_url must be valid UTF-8"}
 		}
 		if strings.TrimSpace(*in.ImageURL) != "" {
-			if err := validateHTTPURL("image_url", *in.ImageURL); err != nil {
-				return err
+			var err error
+			inlineData, inlineCT, err = validateImageURL("image_url", *in.ImageURL)
+			if err != nil {
+				return nil, "", err
 			}
 		}
 	}
 	if in.Chapters != nil {
 		if err := validateChapters(*in.Chapters, limits); err != nil {
-			return err
+			return nil, "", err
 		}
 	}
-	return nil
+	return inlineData, inlineCT, nil
 }
 
 func validateDescription(desc string, limits Limits) error {
@@ -194,17 +220,29 @@ func validateDescription(desc string, limits Limits) error {
 	return nil
 }
 
+func validateImageURL(field, raw string) ([]byte, string, error) {
+	if !utf8.ValidString(raw) {
+		return nil, "", &ValidationError{Field: field, Message: field + " must be valid UTF-8"}
+	}
+	s := strings.TrimSpace(raw)
+	if cover.IsInlineDataURI(s) {
+		data, ct, err := cover.DecodeInlineDataURI(s)
+		if err != nil {
+			return nil, "", &ValidationError{Field: field, Message: err.Error()}
+		}
+		return data, ct, nil
+	}
+	if err := validateHTTPURL(field, s); err != nil {
+		return nil, "", err
+	}
+	return nil, "", nil
+}
+
 func validateHTTPURL(field, raw string) error {
 	if !utf8.ValidString(raw) {
 		return &ValidationError{Field: field, Message: field + " must be valid UTF-8"}
 	}
 	s := strings.TrimSpace(raw)
-	if field == "image_url" && cover.IsInlineDataURI(s) {
-		if _, _, err := cover.DecodeInlineDataURI(s); err != nil {
-			return &ValidationError{Field: "image_url", Message: err.Error()}
-		}
-		return nil
-	}
 	u, err := url.Parse(s)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return &ValidationError{Field: field, Message: field + " must be a valid http:// or https:// URL"}
@@ -213,6 +251,9 @@ func validateHTTPURL(field, raw string) error {
 }
 
 func validateChapters(chapters []Chapter, limits Limits) error {
+	if len(chapters) > DefaultMaxChapters {
+		return &ValidationError{Field: "chapters", Message: fmt.Sprintf("chapters must contain at most %d items", DefaultMaxChapters)}
+	}
 	for _, ch := range chapters {
 		if math.IsNaN(ch.StartSeconds) || math.IsInf(ch.StartSeconds, 0) || ch.StartSeconds < 0 {
 			return &ValidationError{Field: "chapters", Message: "chapter start_seconds must be >= 0"}

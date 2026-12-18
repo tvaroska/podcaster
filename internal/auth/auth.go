@@ -95,6 +95,9 @@ func (c FeedCreds) ExpectedToken() string {
 	if c.Token != "" {
 		return c.Token
 	}
+	if c.Username == "" || c.Password == "" {
+		return ""
+	}
 	sum := sha256.Sum256([]byte(c.Username + ":" + c.Password))
 	return hex.EncodeToString(sum[:16])
 }
