@@ -25,8 +25,17 @@ func (h *Handler) createEpisode(w http.ResponseWriter, r *http.Request) {
 	podcastID := strings.ToLower(strings.TrimSpace(in.PodcastID))
 	switch p.Role {
 	case auth.RoleDefaultSubmitter:
+		if h.defaultFeedDisabled() {
+			writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled"))
+			return
+		}
 		if podcastID != "" {
 			writeJSON(w, http.StatusForbidden, errorBody("default submit key cannot publish to a user podcast"))
+			return
+		}
+	case auth.RoleAdmin:
+		if h.defaultFeedDisabled() && podcastID == "" {
+			writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled; specify podcast_id"))
 			return
 		}
 	case auth.RolePodcastSubmitter:
@@ -113,11 +122,20 @@ func (h *Handler) listEpisodes(w http.ResponseWriter, r *http.Request) {
 	}
 	switch p.Role {
 	case auth.RoleDefaultSubmitter:
+		if h.defaultFeedDisabled() {
+			writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled"))
+			return
+		}
 		if filter.PodcastID != "" {
 			writeJSON(w, http.StatusForbidden, errorBody("default submit key cannot list episodes for a user podcast"))
 			return
 		}
 		filter.OnlyDefault = true
+	case auth.RoleAdmin:
+		if h.defaultFeedDisabled() && filter.OnlyDefault {
+			writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled"))
+			return
+		}
 	case auth.RolePodcastSubmitter:
 		if filter.OnlyDefault || (filter.PodcastID != "" && filter.PodcastID != p.PodcastID) {
 			writeJSON(w, http.StatusForbidden, errorBody("submit key is scoped to podcast "+p.PodcastID))
@@ -165,6 +183,10 @@ func (h *Handler) getEpisode(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if p.Role == auth.RoleDefaultSubmitter && h.defaultFeedDisabled() {
+		writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled"))
+		return
+	}
 	id := r.PathValue("id")
 	ep, err := h.App.Store.Get(r.Context(), id)
 	if err != nil {
@@ -185,6 +207,10 @@ func (h *Handler) getEpisode(w http.ResponseWriter, r *http.Request) {
 func (h *Handler) updateEpisode(w http.ResponseWriter, r *http.Request) {
 	p, ok := requirePrincipal(w, r)
 	if !ok {
+		return
+	}
+	if p.Role == auth.RoleDefaultSubmitter && h.defaultFeedDisabled() {
+		writeJSON(w, http.StatusForbidden, errorBody("default feed is disabled"))
 		return
 	}
 	id := strings.TrimSpace(r.PathValue("id"))

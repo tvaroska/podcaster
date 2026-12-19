@@ -314,3 +314,157 @@ func TestLargeWritesAreLimited(t *testing.T) {
 		t.Fatalf("in-flight large writes failed: rest=%d mcp=%d", rest1Code, mcp1Code)
 	}
 }
+
+func TestDefaultFeedCanBeDisabled(t *testing.T) {
+	t.Parallel()
+	application, cfg, _ := testApp(t)
+	cfg.DisableDefaultFeed = true
+	cfg.AdminAPIKey = "admin-key"
+	h := (&Handler{App: application, Cfg: cfg, Cover: sharedTestCover(), Log: slog.New(slog.NewTextHandler(io.Discard, nil))}).Router()
+
+	// Create a named show (must remain fully functional when default feed is disabled).
+	show, err := application.CreatePodcast(t.Context(), podcast.CreateInput{
+		ID:    "alice",
+		Title: "Alice Show",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin publish without podcast_id is refused with 403.
+	body := `{"title":"Default Episode","content":"Good morning. Should be refused on disabled default feed."}`
+	reqAdminDef := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(body))
+	reqAdminDef.Header.Set("Authorization", "Bearer admin-key")
+	reqAdminDef.Header.Set("Content-Type", "application/json")
+	rrAdminDef := httptest.NewRecorder()
+	h.ServeHTTP(rrAdminDef, reqAdminDef)
+	if rrAdminDef.Code != http.StatusForbidden {
+		t.Fatalf("admin publish to disabled default feed = %d (%s), want 403", rrAdminDef.Code, rrAdminDef.Body.String())
+	}
+
+	// Default submit key publish and list are refused with 403.
+	reqDefKey := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(body))
+	reqDefKey.Header.Set("Authorization", "Bearer secret-key")
+	reqDefKey.Header.Set("Content-Type", "application/json")
+	rrDefKey := httptest.NewRecorder()
+	h.ServeHTTP(rrDefKey, reqDefKey)
+	if rrDefKey.Code != http.StatusForbidden {
+		t.Fatalf("default-key publish when disabled = %d, want 403", rrDefKey.Code)
+	}
+	reqDefList := httptest.NewRequest(http.MethodGet, "/v1/episodes?only_default=true", nil)
+	reqDefList.Header.Set("Authorization", "Bearer admin-key")
+	rrDefList := httptest.NewRecorder()
+	h.ServeHTTP(rrDefList, reqDefList)
+	if rrDefList.Code != http.StatusForbidden {
+		t.Fatalf("only_default=true list when disabled = %d, want 403", rrDefList.Code)
+	}
+
+	// Default-feed routes all return 404 when disabled.
+	for _, path := range []string{
+		"/podcast.xml?token=" + cfg.FeedToken,
+		"/feed.xml?token=" + cfg.FeedToken,
+		"/audio/ep_1.mp3?token=" + cfg.FeedToken,
+		"/episodes/ep_1/chapters.json?token=" + cfg.FeedToken,
+		"/episodes/ep_1/cover.png",
+		"/cover.png",
+	} {
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, path, nil))
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET %s when default feed disabled = %d, want 404", path, rr.Code)
+		}
+	}
+
+	// Named-show publish and feed remain active.
+	reqAlice := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(`{"podcast_id":"alice","title":"Alice Ep","content":"Good morning Alice. Named show still works."}`))
+	reqAlice.Header.Set("Authorization", "Bearer admin-key")
+	reqAlice.Header.Set("Content-Type", "application/json")
+	rrAlice := httptest.NewRecorder()
+	h.ServeHTTP(rrAlice, reqAlice)
+	if rrAlice.Code != http.StatusAccepted {
+		t.Fatalf("named-show publish = %d (%s), want 202", rrAlice.Code, rrAlice.Body.String())
+	}
+	rrFeed := httptest.NewRecorder()
+	h.ServeHTTP(rrFeed, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+show.Token, nil))
+	if rrFeed.Code != http.StatusOK {
+		t.Fatalf("GET /p/alice/podcast.xml = %d, want 200", rrFeed.Code)
+	}
+}
+
+type failingGetStore struct {
+	store.Store
+	getErr error
+}
+
+func (f *failingGetStore) Get(context.Context, string) (*episode.Episode, error) {
+	return nil, f.getErr
+}
+
+func TestSurfaceCleanupContracts(t *testing.T) {
+	t.Parallel()
+	application, cfg, h := testApp(t)
+	ctx := t.Context()
+
+	// 1. RSS channel <link> points to routed feed URLs, not unrouted "/" or "/p/{id}".
+	show, err := application.CreatePodcast(ctx, podcast.CreateInput{ID: "alice", Title: "Alice Show"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rrDefFeed := httptest.NewRecorder()
+	reqDefFeed := httptest.NewRequest(http.MethodGet, "/podcast.xml", nil)
+	reqDefFeed.SetBasicAuth(cfg.FeedUsername, cfg.FeedPassword)
+	h.ServeHTTP(rrDefFeed, reqDefFeed)
+	if rrDefFeed.Code != http.StatusOK || !strings.Contains(rrDefFeed.Body.String(), "<link>http://podcast.example.com/podcast.xml</link>") {
+		t.Fatalf("default channel <link> mismatch: status=%d body=%s", rrDefFeed.Code, rrDefFeed.Body.String())
+	}
+	rrShowFeed := httptest.NewRecorder()
+	h.ServeHTTP(rrShowFeed, httptest.NewRequest(http.MethodGet, "/p/alice/podcast.xml?token="+show.Token, nil))
+	if rrShowFeed.Code != http.StatusOK || !strings.Contains(rrShowFeed.Body.String(), "<link>http://podcast.example.com/p/alice/podcast.xml</link>") {
+		t.Fatalf("show channel <link> mismatch: status=%d body=%s", rrShowFeed.Code, rrShowFeed.Body.String())
+	}
+
+	// 2. Dead .wav and .aac extensions (and bare ".mp3") are rejected by parseAudioFile and /audio/{file}.
+	for _, bad := range []string{"ep_1.wav", "ep_1.aac", ".mp3", "ep_1.ogg", "../ep_1.mp3"} {
+		if id, ok := parseAudioFile(bad); ok {
+			t.Fatalf("parseAudioFile(%q) = (%q, true), want false", bad, id)
+		}
+	}
+	for _, path := range []string{"/audio/ep_1.wav", "/audio/ep_1.aac"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.SetBasicAuth(cfg.FeedUsername, cfg.FeedPassword)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if rr.Code != http.StatusNotFound {
+			t.Fatalf("GET %s = %d, want 404", path, rr.Code)
+		}
+	}
+
+	// 3. decodeJSON rejects trailing JSON tokens.
+	reqTrail := httptest.NewRequest(http.MethodPost, "/v1/episodes", strings.NewReader(`{"title":"Valid","content":"Hello world trailing payload."}{"extra":1}`))
+	reqTrail.Header.Set("Authorization", "Bearer secret-key")
+	reqTrail.Header.Set("Content-Type", "application/json")
+	rrTrail := httptest.NewRecorder()
+	h.ServeHTTP(rrTrail, reqTrail)
+	if rrTrail.Code != http.StatusBadRequest {
+		t.Fatalf("trailing JSON POST /v1/episodes = %d (%s), want 400", rrTrail.Code, rrTrail.Body.String())
+	}
+
+	// 4. Audio handler logs non-ErrNotFound store errors at ERROR level and returns 500.
+	var logBuf bytes.Buffer
+	log := slog.New(slog.NewTextHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	application.Store = &failingGetStore{
+		Store:  application.Store,
+		getErr: errors.New("firestore rpc unavailable"),
+	}
+	hErr := (&Handler{App: application, Cfg: cfg, Cover: sharedTestCover(), Log: log}).Router()
+	reqErr := httptest.NewRequest(http.MethodGet, "/audio/ep_boom.mp3", nil)
+	reqErr.SetBasicAuth(cfg.FeedUsername, cfg.FeedPassword)
+	rrErr := httptest.NewRecorder()
+	hErr.ServeHTTP(rrErr, reqErr)
+	if rrErr.Code != http.StatusInternalServerError {
+		t.Fatalf("GET /audio on store error = %d, want 500", rrErr.Code)
+	}
+	if !strings.Contains(logBuf.String(), "level=ERROR") || !strings.Contains(logBuf.String(), "load episode for audio") {
+		t.Fatalf("expected ERROR log on audio store failure, got: %s", logBuf.String())
+	}
+}

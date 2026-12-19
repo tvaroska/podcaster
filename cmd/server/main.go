@@ -40,14 +40,11 @@ func main() {
 	}
 	defer application.Close()
 
-	reconcileInterval := time.Duration(0)
-	if cfg.JobBackend == config.BackendCloudRun {
-		reconcileInterval = cfg.ReconcileInterval
-	}
+	startupReconcile, periodicReconcile, reconcileInterval := reconcileSchedule(cfg, application)
 	reconcileDone := make(chan struct{})
 	go func() {
 		defer close(reconcileDone)
-		runReconcileLoop(ctx, reconcileInterval, application.Reconcile, log)
+		runReconcileLoop(ctx, reconcileInterval, startupReconcile, periodicReconcile, log)
 	}()
 	defer func() {
 		stop()
@@ -105,14 +102,28 @@ func main() {
 	}
 }
 
-func runReconcileLoop(ctx context.Context, interval time.Duration, reconcile func(context.Context) error, log *slog.Logger) {
+func reconcileSchedule(cfg *config.Config, application *app.App) (startup, periodic func(context.Context) error, interval time.Duration) {
+	startup = application.Reconcile
+	switch cfg.JobBackend {
+	case config.BackendCloudRun:
+		return startup, application.Reconcile, cfg.ReconcileInterval
+	case config.BackendLocal:
+		return startup, application.ReconcileDeferred, cfg.ReconcileInterval
+	default:
+		return startup, nil, 0
+	}
+}
+
+func runReconcileLoop(ctx context.Context, interval time.Duration, startup, periodic func(context.Context) error, log *slog.Logger) {
 	if log == nil {
 		log = slog.Default()
 	}
-	if err := reconcile(ctx); err != nil && ctx.Err() == nil {
-		log.Warn("reconciliation completed with errors", "err", err)
+	if startup != nil {
+		if err := startup(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("reconciliation completed with errors", "err", err)
+		}
 	}
-	if interval <= 0 {
+	if interval <= 0 || periodic == nil {
 		return
 	}
 	ticker := time.NewTicker(interval)
@@ -122,7 +133,7 @@ func runReconcileLoop(ctx context.Context, interval time.Duration, reconcile fun
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			if err := reconcile(ctx); err != nil && ctx.Err() == nil {
+			if err := periodic(ctx); err != nil && ctx.Err() == nil {
 				log.Warn("reconciliation completed with errors", "err", err)
 			}
 		}

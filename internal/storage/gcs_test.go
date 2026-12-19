@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -167,10 +170,14 @@ func TestGCSSignedURLUsesV4AndHonorsCancelledContext(t *testing.T) {
 	}
 }
 
+func isGCSMediaRead(r *http.Request) bool {
+	return r.URL.Query().Get("alt") == "media" || !strings.HasPrefix(r.URL.Path, "/storage/v1/")
+}
+
 func TestGCSObjectReadAtOrPastEOFSkipsRangeReader(t *testing.T) {
 	var rangeReads atomic.Int32
 	store := newTestGCS(t, func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Query().Get("alt") == "media" {
+		if isGCSMediaRead(r) {
 			rangeReads.Add(1)
 			http.Error(w, "unexpected range read", http.StatusRequestedRangeNotSatisfiable)
 			return
@@ -210,5 +217,129 @@ func TestGCSObjectReadAtOrPastEOFSkipsRangeReader(t *testing.T) {
 	}
 	if got := rangeReads.Load(); got != 0 {
 		t.Fatalf("expected 0 range reads past EOF, got %d", got)
+	}
+}
+
+func TestGCSOpenReadSeek(t *testing.T) {
+	payload := []byte("0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+	updated := time.Date(2026, 12, 18, 9, 30, 0, 0, time.UTC)
+
+	var (
+		mu      sync.Mutex
+		ranges  []string
+		altHits int
+	)
+	store := newTestGCS(t, func(w http.ResponseWriter, r *http.Request) {
+		if isGCSMediaRead(r) {
+			rng := r.Header.Get("Range")
+			mu.Lock()
+			altHits++
+			ranges = append(ranges, rng)
+			mu.Unlock()
+
+			start := 0
+			if strings.HasPrefix(rng, "bytes=") {
+				spec := strings.TrimPrefix(rng, "bytes=")
+				fromStr, _, _ := strings.Cut(spec, "-")
+				if fromStr != "" {
+					n, err := strconv.Atoi(fromStr)
+					if err != nil || n < 0 || n >= len(payload) {
+						http.Error(w, "invalid range", http.StatusRequestedRangeNotSatisfiable)
+						return
+					}
+					start = n
+				}
+			}
+			slice := payload[start:]
+			w.Header().Set("Content-Type", "audio/mpeg")
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			if rng != "" {
+				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(payload)-1, len(payload)))
+				w.WriteHeader(http.StatusPartialContent)
+			} else {
+				w.WriteHeader(http.StatusOK)
+			}
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = fmt.Fprintf(w, `{"name":"audio/ep_seek.mp3","bucket":"test-bucket","size":"%d","contentType":"audio/mpeg","updated":"%s"}`,
+			len(payload), updated.Format(time.RFC3339))
+	})
+
+	obj, err := store.Open(t.Context(), "audio/ep_seek.mp3")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer obj.Close()
+
+	meta := obj.Stat()
+	if meta.Key != "audio/ep_seek.mp3" || meta.Size != int64(len(payload)) || meta.ContentType != "audio/mpeg" || !meta.LastModified.Equal(updated) {
+		t.Fatalf("Stat mismatch: %+v", meta)
+	}
+
+	// Read first 5 bytes from offset 0.
+	buf := make([]byte, 5)
+	if _, err := io.ReadFull(obj, buf); err != nil {
+		t.Fatalf("Read initial 5 bytes: %v", err)
+	}
+	if string(buf) != "01234" {
+		t.Fatalf("initial read = %q, want %q", string(buf), "01234")
+	}
+
+	// SeekStart mid-stream must close prior reader and issue a new Range read from offset 10.
+	pos, err := obj.Seek(10, io.SeekStart)
+	if err != nil || pos != 10 {
+		t.Fatalf("Seek(10, SeekStart) = (%d, %v)", pos, err)
+	}
+	buf6 := make([]byte, 6)
+	if _, err := io.ReadFull(obj, buf6); err != nil {
+		t.Fatalf("Read after SeekStart: %v", err)
+	}
+	if string(buf6) != "ABCDEF" {
+		t.Fatalf("SeekStart read = %q, want %q", string(buf6), "ABCDEF")
+	}
+
+	// SeekCurrent advances from 16 to 20.
+	pos, err = obj.Seek(4, io.SeekCurrent)
+	if err != nil || pos != 20 {
+		t.Fatalf("Seek(4, SeekCurrent) = (%d, %v), want (20, nil)", pos, err)
+	}
+	buf4 := make([]byte, 4)
+	if _, err := io.ReadFull(obj, buf4); err != nil {
+		t.Fatalf("Read after SeekCurrent: %v", err)
+	}
+	if string(buf4) != "KLMN" {
+		t.Fatalf("SeekCurrent read = %q, want %q", string(buf4), "KLMN")
+	}
+
+	// SeekEnd(-4) reads the final 4 bytes and then hits io.EOF cleanly.
+	pos, err = obj.Seek(-4, io.SeekEnd)
+	if err != nil || pos != int64(len(payload)-4) {
+		t.Fatalf("Seek(-4, SeekEnd) = (%d, %v)", pos, err)
+	}
+	tail, err := io.ReadAll(obj)
+	if err != nil {
+		t.Fatalf("ReadAll tail: %v", err)
+	}
+	if string(tail) != "WXYZ" {
+		t.Fatalf("SeekEnd tail = %q, want %q", string(tail), "WXYZ")
+	}
+
+	if _, err := obj.Seek(-1, io.SeekStart); err == nil {
+		t.Fatal("expected error for negative seek")
+	}
+	if _, err := obj.Seek(0, 99); err == nil {
+		t.Fatal("expected error for invalid whence")
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	if altHits != 4 {
+		t.Fatalf("expected 4 media range fetches across Open/Seek/Read sequence, got %d (%v)", altHits, ranges)
+	}
+	if ranges[1] != "bytes=10-" || ranges[2] != "bytes=20-" || ranges[3] != "bytes=32-" {
+		t.Fatalf("unexpected Range headers: %v", ranges)
 	}
 }

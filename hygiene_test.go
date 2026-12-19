@@ -108,7 +108,7 @@ func TestPortableRepoHygieneAndLinks(t *testing.T) {
 			}
 		}
 
-		if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+		if strings.HasSuffix(name, ".go") {
 			nonBlank := 0
 			for _, line := range strings.Split(text, "\n") {
 				if strings.TrimSpace(line) != "" {
@@ -141,6 +141,63 @@ func TestPortableRepoHygieneAndLinks(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+
+	verifyCloudBuildTriggers(t, repoRoot)
+}
+
+func verifyCloudBuildTriggers(t *testing.T, repoRoot string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(repoRoot, "ci", "trigger.yaml"))
+	if err != nil {
+		t.Fatalf("read ci/trigger.yaml: %v", err)
+	}
+	filenameCount := 0
+	tagCount := 0
+	for _, rawLine := range strings.Split(string(raw), "\n") {
+		line := strings.TrimSpace(rawLine)
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if v, ok := strings.CutPrefix(line, "filename:"); ok {
+			filenameCount++
+			target := strings.Trim(strings.TrimSpace(v), `"'`)
+			if target == "" {
+				t.Fatal("ci/trigger.yaml contains empty filename:")
+			}
+			resolved := filepath.Clean(filepath.Join(repoRoot, filepath.FromSlash(target)))
+			relToRepo, rerr := filepath.Rel(repoRoot, resolved)
+			if rerr != nil || strings.HasPrefix(relToRepo, "..") {
+				t.Fatalf("ci/trigger.yaml filename escapes repo: %q", target)
+			}
+			if info, serr := os.Stat(resolved); serr != nil || info.IsDir() {
+				t.Fatalf("ci/trigger.yaml filename %q does not exist: %v", target, serr)
+			}
+		}
+		if v, ok := strings.CutPrefix(line, "tag:"); ok {
+			tagCount++
+			pattern := strings.Trim(strings.TrimSpace(v), `"'`)
+			re, rerr := regexp.Compile(pattern)
+			if rerr != nil {
+				t.Fatalf("ci/trigger.yaml invalid tag regex %q: %v", pattern, rerr)
+			}
+			for _, good := range []string{"v0.6.1", "v0.6.2-rc.1"} {
+				if !re.MatchString(good) {
+					t.Errorf("ci/trigger.yaml tag regex %q must match %q", pattern, good)
+				}
+			}
+			for _, bad := range []string{"main", "v0.6", "0.6.1"} {
+				if re.MatchString(bad) {
+					t.Errorf("ci/trigger.yaml tag regex %q must reject %q", pattern, bad)
+				}
+			}
+		}
+	}
+	if filenameCount == 0 {
+		t.Fatal("ci/trigger.yaml must declare at least one filename:")
+	}
+	if tagCount == 0 {
+		t.Fatal("ci/trigger.yaml must declare at least one release tag: regex")
 	}
 }
 

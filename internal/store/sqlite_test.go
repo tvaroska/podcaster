@@ -64,13 +64,15 @@ func TestSQLiteCRUD(t *testing.T) {
 	}
 
 	pub := now.Add(time.Minute)
-	swapped.Status = episode.StatusReady
-	swapped.AudioURI = "audio/ep_abc.mp3"
-	swapped.Description = "Updated episode description"
-	swapped.ImageURL = "https://example.com/ep1-updated.png"
-	swapped.Chapters = []episode.Chapter{{StartSeconds: 0, Title: "Single Chapter"}}
-	swapped.PublishedAt = &pub
-	if err := s.Update(ctx, swapped); err != nil {
+	if _, err := s.MutateEpisode(ctx, swapped.ID, func(cur *episode.Episode) error {
+		cur.Status = episode.StatusReady
+		cur.AudioURI = "audio/ep_abc.mp3"
+		cur.Description = "Updated episode description"
+		cur.ImageURL = "https://example.com/ep1-updated.png"
+		cur.Chapters = []episode.Chapter{{StartSeconds: 0, Title: "Single Chapter"}}
+		cur.PublishedAt = &pub
+		return nil
+	}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -121,12 +123,14 @@ func TestSQLitePodcastIsolation(t *testing.T) {
 		t.Fatalf("expected ErrNotFound for empty key, got %v", err)
 	}
 
-	alice.Password = "new_pw"
-	alice.Token = "new_tok"
-	alice.SubmitKey = "sk_alice_456"
-	alice.ImageURL = "https://example.com/alice-v2.png"
-	if err := s.UpdatePodcast(ctx, alice); err != nil {
-		t.Fatalf("UpdatePodcast: %v", err)
+	if _, err := s.MutatePodcast(ctx, "alice", func(p *podcast.Podcast) error {
+		p.Password = "new_pw"
+		p.Token = "new_tok"
+		p.SubmitKey = "sk_alice_456"
+		p.ImageURL = "https://example.com/alice-v2.png"
+		return nil
+	}); err != nil {
+		t.Fatalf("MutatePodcast: %v", err)
 	}
 	updated, err := s.GetPodcast(ctx, "alice")
 	if err != nil || updated.Password != "new_pw" || updated.Token != "new_tok" || updated.SubmitKey != "sk_alice_456" || updated.ImageURL != "https://example.com/alice-v2.png" {
@@ -138,7 +142,7 @@ func TestSQLitePodcastIsolation(t *testing.T) {
 	if byNewKey, err := s.GetPodcastBySubmitKey(ctx, "sk_alice_456"); err != nil || byNewKey.ID != "alice" {
 		t.Fatalf("expected new submit key to match alice, got %+v %v", byNewKey, err)
 	}
-	if err := s.UpdatePodcast(ctx, &podcast.Podcast{ID: "missing", Title: "Missing"}); !errors.Is(err, ErrNotFound) {
+	if _, err := s.MutatePodcast(ctx, "missing", func(p *podcast.Podcast) error { return nil }); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("expected ErrNotFound updating missing podcast, got %v", err)
 	}
 

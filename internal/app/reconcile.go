@@ -141,16 +141,42 @@ func (a *App) Reconcile(ctx context.Context) error {
 		return nil
 	}
 
+	return a.reconcilePending(ctx, pendCutoff, false)
+}
+
+// ReconcileDeferred re-enqueues only PENDING episodes whose previous dispatch failed
+// (marked with enqueueFailurePrefix), leaving in-flight and already-queued rows untouched.
+func (a *App) ReconcileDeferred(ctx context.Context) error {
+	if a.Store == nil || a.Jobs == nil {
+		return nil
+	}
+	return a.reconcilePending(ctx, time.Time{}, true)
+}
+
+func (a *App) reconcilePending(ctx context.Context, pendCutoff time.Time, onlyDeferred bool) error {
+	log := a.logger()
+	maxDispatches := a.maxDispatches()
+
 	// Collect all PENDING rows before mutating/leasing so transitions do not shift pagination offsets.
 	pendList, err := a.listAllByStatus(ctx, episode.StatusPending)
+	stillDeferred := false
 	if err != nil {
 		log.Warn("reconcile: list PENDING episodes failed", "err", err)
+		if onlyDeferred {
+			stillDeferred = true
+		}
 	}
 	for _, ep := range pendList {
 		if ctx.Err() != nil {
+			if stillDeferred || onlyDeferred {
+				a.hasDeferred.Store(true)
+			}
 			return ctx.Err()
 		}
 		deferred := strings.HasPrefix(ep.ErrorMessage, enqueueFailurePrefix)
+		if onlyDeferred && !deferred {
+			continue
+		}
 		ref := ep.CreatedAt
 		if ep.ClaimedAt != nil && !ep.ClaimedAt.IsZero() {
 			ref = *ep.ClaimedAt
@@ -160,7 +186,7 @@ func (a *App) Reconcile(ctx context.Context) error {
 		}
 
 		// Atomically claim the dispatch window and increment DispatchCount before calling
-		// Jobs.Enqueue so concurrent Cloud Run replicas cannot double-dispatch the same row.
+		// Jobs.Enqueue so concurrent replicas cannot double-dispatch the same row.
 		var (
 			shouldEnqueue  bool
 			failedTerminal bool
@@ -174,6 +200,9 @@ func (a *App) Reconcile(ctx context.Context) error {
 				return errReconcileSkip
 			}
 			curDeferred := strings.HasPrefix(cur.ErrorMessage, enqueueFailurePrefix)
+			if onlyDeferred && !curDeferred {
+				return errReconcileSkip
+			}
 			curRef := cur.CreatedAt
 			if cur.ClaimedAt != nil && !cur.ClaimedAt.IsZero() {
 				curRef = *cur.ClaimedAt
@@ -217,17 +246,25 @@ func (a *App) Reconcile(ctx context.Context) error {
 		log.Info("reconcile: re-enqueueing PENDING episode", "episode_id", ep.ID, "deferred", wasDeferred)
 		if qerr := a.Jobs.Enqueue(ctx, ep.ID); qerr != nil {
 			log.Warn("reconcile: failed to enqueue episode", "episode_id", ep.ID, "err", qerr)
+			stillDeferred = true
 			msg := enqueueFailurePrefix + qerr.Error()
+			ctxCancelled := ctx.Err() != nil
 			saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 			_, _ = a.Store.MutateEpisode(saveCtx, ep.ID, func(cur *episode.Episode) error {
 				if cur.Status != episode.StatusPending {
 					return errReconcileSkip
 				}
 				cur.ErrorMessage = msg
+				if ctxCancelled && cur.DispatchCount > 0 {
+					cur.DispatchCount--
+				}
 				return nil
 			})
 			cancel()
 		}
+	}
+	if stillDeferred {
+		a.hasDeferred.Store(true)
 	}
 	return nil
 }

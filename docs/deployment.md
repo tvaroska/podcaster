@@ -22,6 +22,7 @@ set -a && source .env && set +a
 | `AGENT_API_KEY` | `dev-agent-key` in local mode | Bearer token for REST + MCP (acts as super key when `ADMIN_API_KEY` is unset, or default-feed submit key when `ADMIN_API_KEY` is set) |
 | `FEED_USERNAME` / `FEED_PASSWORD` | `podcast` / `podcast` in local mode | HTTP Basic for the **default** show (`/podcast.xml`) |
 | `FEED_TOKEN` | `dev-feed-token` in local mode only when `FEED_PASSWORD` is also defaulted | Default-show `?token=`; derived from `FEED_USERNAME:FEED_PASSWORD` if empty |
+| `DISABLE_DEFAULT_FEED` | `false` | When `true`, disables the default show (`/podcast.xml`, `/feed.xml`, `/audio/*`, `/episodes/*`, `/cover.png`), refuses default-feed publishes (`403` / MCP error), omits `"default"` from `podcast://shows`, and allows omitting `FEED_*` secrets |
 | `STORE_BACKEND` | `sqlite` | `sqlite` or `firestore` |
 | `SQLITE_PATH` | `data/podcaster.db` | SQLite file |
 | `GCP_PROJECT` | — | Required for Firestore, GCS, Cloud Run Jobs (falls back to `GOOGLE_CLOUD_PROJECT`) |
@@ -231,7 +232,7 @@ gcloud run jobs deploy podcaster-worker \
   --service-account=$WORKER_SA \
   --tasks=1 --max-retries=1 --task-timeout=30m \
   --cpu=2 --memory=2Gi \
-  --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET
+  --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET,WORKER_TIMEOUT=30m,WORKER_MAX_RETRIES=1
 ```
 
 `cmd/worker` disables job dispatch and serves no HTTP routes, so it needs no API/feed secrets, `PUBLIC_BASE_URL`, or `CLOUD_RUN_JOB_NAME`.
@@ -340,6 +341,15 @@ Subscribe in Overcast / Apple Podcasts with the `subscribe_url` from show creati
 ```
 https://FEED_USERNAME:FEED_PASSWORD@HOST/podcast.xml
 ```
+
+### Routed-prefix topology (GKE / shared-host reverse proxy)
+
+When hosting Podcaster behind a shared-hostname Gateway or reverse proxy that forwards only per-show and API prefixes (`/p/`, `/v1/`, `/mcp`, and `/readyz` or `/healthz`) and leaves root default-feed paths (`/podcast.xml`, `/audio/`, `/episodes/`, `/cover.png`) unrouted:
+
+1. Set `DISABLE_DEFAULT_FEED=true` on the control-plane deployment.
+2. Omit `FEED_USERNAME`, `FEED_PASSWORD`, and `FEED_TOKEN` secrets — `Validate()` skips default-feed credential requirements when `DISABLE_DEFAULT_FEED=true`.
+3. Provision per-user shows via `POST /v1/podcasts` (using `ADMIN_API_KEY`, or `AGENT_API_KEY` when `ADMIN_API_KEY` is unset) and publish with an explicit `podcast_id` or a per-show `submit_key`. Default-feed publishes (`podcast_id == ""`) are refused (`403` on REST, `IsError: true` on MCP), default-feed routes return `404`, and MCP `podcast://shows` omits `"default"`.
+4. Keep `PUBLIC_BASE_URL` set to the shared public origin (e.g. `https://podcast.example.com`) so per-show `/p/{id}/...` RSS links, enclosures, chapters, and artwork resolve cleanly.
 
 ### Troubleshooting
 

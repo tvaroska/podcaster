@@ -226,31 +226,6 @@ func (s *SQLite) List(ctx context.Context, f episode.ListFilter) ([]*episode.Epi
 	return out, rows.Err()
 }
 
-func (s *SQLite) Update(ctx context.Context, ep *episode.Episode) error {
-	chaptersJSON, err := marshalChapters(ep.Chapters)
-	if err != nil {
-		return err
-	}
-	res, err := s.db.ExecContext(ctx, `
-UPDATE episodes SET
-    podcast_id=?, title=?, description=?, script_text=?, category=?, voice_id=?, image_url=?, chapters_json=?,
-    status=?, audio_uri=?, duration_seconds=?, file_size_bytes=?, content_type=?, error_message=?, dispatch_count=?, claimed_at=?, published_at=?
-WHERE id=?`,
-		ep.PodcastID, ep.Title, ep.Description, ep.ScriptText, ep.Category, ep.VoiceID, ep.ImageURL, chaptersJSON,
-		string(ep.Status), ep.AudioURI,
-		ep.DurationSeconds, ep.FileSizeBytes, ep.ContentType, ep.ErrorMessage, ep.DispatchCount,
-		formatTimePtr(ep.ClaimedAt), formatTimePtr(ep.PublishedAt), ep.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
-}
-
 func (s *SQLite) MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -476,23 +451,6 @@ FROM podcasts ORDER BY created_at DESC`)
 		out = append(out, p)
 	}
 	return out, rows.Err()
-}
-
-func (s *SQLite) UpdatePodcast(ctx context.Context, p *podcast.Podcast) error {
-	res, err := s.db.ExecContext(ctx, `
-UPDATE podcasts SET
-    title=?, description=?, author=?, image_url=?, username=?, password=?, token=?, submit_key=?
-WHERE id=?`,
-		p.Title, p.Description, p.Author, p.ImageURL, p.Username, p.Password, p.Token, p.SubmitKey, p.ID,
-	)
-	if err != nil {
-		return err
-	}
-	n, _ := res.RowsAffected()
-	if n == 0 {
-		return ErrNotFound
-	}
-	return nil
 }
 
 func (s *SQLite) MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error) {

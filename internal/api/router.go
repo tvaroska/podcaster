@@ -40,6 +40,10 @@ func (h *Handler) logger() *slog.Logger {
 	return slog.Default()
 }
 
+func (h *Handler) defaultFeedDisabled() bool {
+	return h.Cfg != nil && h.Cfg.DisableDefaultFeed
+}
+
 func (h *Handler) feed() auth.FeedCreds {
 	return auth.FeedCreds{
 		Username: h.Cfg.FeedUsername,
@@ -73,18 +77,20 @@ func (h *Handler) Router() http.Handler {
 	mux.HandleFunc("PUT /v1/podcasts/{id}", writeRoute(h.updatePodcast))
 	mux.HandleFunc("POST /v1/podcasts/{id}/rotate", writeRoute(h.rotatePodcast))
 	mux.HandleFunc("POST /v1/podcasts/{id}/episodes", writeRoute(h.createPodcastEpisode))
-	mux.HandleFunc("GET /podcast.xml", h.requireFeed(h.podcastXML))
-	mux.HandleFunc("HEAD /podcast.xml", h.requireFeed(h.podcastXML))
-	mux.HandleFunc("GET /feed.xml", h.requireFeed(h.podcastXML))
-	mux.HandleFunc("HEAD /feed.xml", h.requireFeed(h.podcastXML))
-	mux.HandleFunc("GET /episodes/{id}/chapters.json", h.requireFeed(h.chaptersJSON))
-	mux.HandleFunc("HEAD /episodes/{id}/chapters.json", h.requireFeed(h.chaptersJSON))
-	mux.HandleFunc("GET /episodes/{id}/cover.png", h.episodeCover)
-	mux.HandleFunc("HEAD /episodes/{id}/cover.png", h.episodeCover)
-	mux.HandleFunc("GET /audio/{file}", h.requireFeed(h.audio))
-	mux.HandleFunc("HEAD /audio/{file}", h.requireFeed(h.audio))
-	mux.HandleFunc("GET /cover.png", h.cover)
-	mux.HandleFunc("HEAD /cover.png", h.cover)
+	if !h.defaultFeedDisabled() {
+		mux.HandleFunc("GET /podcast.xml", h.requireFeed(h.podcastXML))
+		mux.HandleFunc("HEAD /podcast.xml", h.requireFeed(h.podcastXML))
+		mux.HandleFunc("GET /feed.xml", h.requireFeed(h.podcastXML))
+		mux.HandleFunc("HEAD /feed.xml", h.requireFeed(h.podcastXML))
+		mux.HandleFunc("GET /episodes/{id}/chapters.json", h.requireFeed(h.chaptersJSON))
+		mux.HandleFunc("HEAD /episodes/{id}/chapters.json", h.requireFeed(h.chaptersJSON))
+		mux.HandleFunc("GET /episodes/{id}/cover.png", h.episodeCover)
+		mux.HandleFunc("HEAD /episodes/{id}/cover.png", h.episodeCover)
+		mux.HandleFunc("GET /audio/{file}", h.requireFeed(h.audio))
+		mux.HandleFunc("HEAD /audio/{file}", h.requireFeed(h.audio))
+		mux.HandleFunc("GET /cover.png", h.cover)
+		mux.HandleFunc("HEAD /cover.png", h.cover)
+	}
 	mux.HandleFunc("GET /p/{id}/podcast.xml", h.requirePodcastFeed(h.podcastXML))
 	mux.HandleFunc("HEAD /p/{id}/podcast.xml", h.requirePodcastFeed(h.podcastXML))
 	mux.HandleFunc("GET /p/{id}/feed.xml", h.requirePodcastFeed(h.podcastXML))
@@ -286,7 +292,18 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
 	body := http.MaxBytesReader(w, r.Body, app.MaxRequestBodyBytes)
 	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
-	return dec.Decode(dst)
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing struct{}
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			return err
+		}
+		return errors.New("unexpected trailing data after JSON body")
+	}
+	return nil
 }
 
 func writeDecodeError(w http.ResponseWriter, err error) {
@@ -301,6 +318,8 @@ func writeDecodeError(w http.ResponseWriter, err error) {
 func (h *Handler) writeAppError(w http.ResponseWriter, op string, err error, notFoundMsg, conflictMsg, fallbackMsg string) {
 	kind, msg := app.ClassifyError(err, fallbackMsg)
 	switch kind {
+	case app.ErrKindForbidden:
+		writeJSON(w, http.StatusForbidden, errorBody(msg))
 	case app.ErrKindValidation:
 		writeJSON(w, http.StatusUnprocessableEntity, errorBody(msg))
 	case app.ErrKindNotFound:

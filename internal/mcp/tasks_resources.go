@@ -189,10 +189,13 @@ func toTaskState(ep *episode.Episode) TaskState {
 	}
 }
 
-func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
+func authorizeEpisodeAccess(ctx context.Context, a *app.App, ep *episode.Episode) error {
 	p, err := principalFromContext(ctx)
 	if err != nil {
 		return err
+	}
+	if p.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+		return errors.New("forbidden: default feed is disabled")
 	}
 	if p.Role == auth.RoleDefaultSubmitter && ep.PodcastID != "" {
 		return errors.New("forbidden: default submit key cannot access user podcast episode")
@@ -206,8 +209,12 @@ func authorizeEpisodeAccess(ctx context.Context, ep *episode.Episode) error {
 func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/get",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskGetParams) (*TaskResult, error) {
-			if _, err := principalFromContext(ctx); err != nil {
+			p, err := principalFromContext(ctx)
+			if err != nil {
 				return nil, err
+			}
+			if p.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+				return nil, errors.New("forbidden: default feed is disabled")
 			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
@@ -217,7 +224,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 			if err != nil {
 				return nil, mapMethodError(a, "mcp tasks/get", err, "task not found: "+id, "", "failed to load task")
 			}
-			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+			if err := authorizeEpisodeAccess(ctx, a, ep); err != nil {
 				return nil, err
 			}
 			return &TaskResult{TaskState: toTaskState(ep)}, nil
@@ -227,8 +234,12 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 
 	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/update",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskUpdateParams) (*TaskResult, error) {
-			if _, err := principalFromContext(ctx); err != nil {
+			p, err := principalFromContext(ctx)
+			if err != nil {
 				return nil, err
+			}
+			if p.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+				return nil, errors.New("forbidden: default feed is disabled")
 			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
@@ -238,7 +249,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 			if err != nil {
 				return nil, mapMethodError(a, "mcp tasks/update load", err, "task not found: "+id, "", "failed to load task")
 			}
-			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+			if err := authorizeEpisodeAccess(ctx, a, ep); err != nil {
 				return nil, err
 			}
 			updated, err := a.UpdateEpisode(ctx, id, episode.UpdateInput{
@@ -258,8 +269,12 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 
 	if err := mcpsdk.AddReceivingCustomMethod(s, "tasks/cancel",
 		func(ctx context.Context, _ *mcpsdk.ServerSession, params *TaskCancelParams) (*TaskResult, error) {
-			if _, err := principalFromContext(ctx); err != nil {
+			p, err := principalFromContext(ctx)
+			if err != nil {
 				return nil, err
+			}
+			if p.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+				return nil, errors.New("forbidden: default feed is disabled")
 			}
 			if params == nil || strings.TrimSpace(params.TaskID) == "" {
 				return nil, fmt.Errorf("taskId is required")
@@ -269,7 +284,7 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 			if err != nil {
 				return nil, mapMethodError(a, "mcp tasks/cancel load", err, "task not found: "+id, "", "failed to load task")
 			}
-			if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+			if err := authorizeEpisodeAccess(ctx, a, ep); err != nil {
 				return nil, err
 			}
 			cancelled, err := a.CancelEpisode(ctx, id, params.Reason)
@@ -331,6 +346,9 @@ func registerTaskMethods(s *mcpsdk.Server, a *app.App) error {
 			}
 			switch p.Role {
 			case auth.RoleDefaultSubmitter:
+				if defaultFeedDisabled(a) {
+					return nil, errors.New("forbidden: default feed is disabled")
+				}
 				if filter.PodcastID != "" {
 					return nil, errors.New("forbidden: default submit key cannot list user podcast tasks")
 				}
@@ -401,7 +419,7 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 			FeedURL     string `json:"feed_url"`
 		}
 		shows := make([]showSummary, 0)
-		if p.Role == auth.RoleAdmin || p.Role == auth.RoleDefaultSubmitter {
+		if !defaultFeedDisabled(a) && (p.Role == auth.RoleAdmin || p.Role == auth.RoleDefaultSubmitter) {
 			shows = append(shows, showSummary{
 				ID:          DefaultShowResourceSlug,
 				Title:       a.Cfg.PodcastTitle,
@@ -469,6 +487,9 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 		// enumerate episode IDs or trigger unauthorized store reads.
 		switch p.Role {
 		case auth.RoleDefaultSubmitter:
+			if defaultFeedDisabled(a) {
+				return nil, errors.New("forbidden: default feed is disabled")
+			}
 			if showID != DefaultShowResourceSlug {
 				return nil, errors.New("forbidden: default submit key cannot access user podcast episode")
 			}
@@ -476,6 +497,9 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 			if showID != p.PodcastID {
 				return nil, errors.New("forbidden: submit key is scoped to podcast " + p.PodcastID)
 			}
+		}
+		if defaultFeedDisabled(a) && showID == DefaultShowResourceSlug {
+			return nil, mcpsdk.ResourceNotFoundError(uri)
 		}
 		ep, err := a.Store.Get(ctx, epID)
 		if err != nil {
@@ -487,7 +511,7 @@ func registerResources(s *mcpsdk.Server, a *app.App) {
 		if showSlugForEpisode(ep.PodcastID) != showID {
 			return nil, mcpsdk.ResourceNotFoundError(uri)
 		}
-		if err := authorizeEpisodeAccess(ctx, ep); err != nil {
+		if err := authorizeEpisodeAccess(ctx, a, ep); err != nil {
 			return nil, err
 		}
 

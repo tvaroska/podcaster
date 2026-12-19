@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/firestore"
+
 	"github.com/tvaroska/podcaster/internal/episode"
 	"github.com/tvaroska/podcaster/internal/podcast"
 )
@@ -160,17 +162,43 @@ func TestFirestoreIndexesMatchQueries(t *testing.T) {
 		got[key] = true
 	}
 
-	required := []string{
-		// List(Status) + Startup Reconcile
-		"episodes|COLLECTION|status:ASCENDING,created_at:DESCENDING",
-		// List(PodcastID / OnlyDefault)
-		"episodes|COLLECTION|podcast_id:ASCENDING,created_at:DESCENDING",
-		// List(PodcastID / OnlyDefault + Status) — RSS feeds
-		"episodes|COLLECTION|podcast_id:ASCENDING,status:ASCENDING,created_at:DESCENDING",
+	// Derive every required composite index directly from Firestore.List's query builder
+	// across all filter shapes exercised by REST, MCP, RSS, and Reconcile.
+	filters := []episode.ListFilter{
+		{},
+		{Status: episode.StatusReady},
+		{Statuses: []episode.Status{episode.StatusPending, episode.StatusProcessing}},
+		{PodcastID: "alice"},
+		{OnlyDefault: true},
+		{PodcastID: "alice", Status: episode.StatusReady},
+		{OnlyDefault: true, Status: episode.StatusReady},
+		{PodcastID: "alice", Statuses: []episode.Status{episode.StatusPending, episode.StatusProcessing}},
+		{OnlyDefault: true, Statuses: []episode.Status{episode.StatusPending, episode.StatusProcessing}},
 	}
-	for _, want := range required {
-		if !got[want] {
-			t.Fatalf("deploy/firestore.indexes.json missing required composite index %q (have %v)", want, got)
+	needed := map[string]bool{}
+	for _, f := range filters {
+		spec := episodeListQuerySpec(f)
+		if len(spec.wheres) == 0 {
+			continue
+		}
+		parts := make([]string, 0, len(spec.wheres)+1)
+		for _, w := range spec.wheres {
+			parts = append(parts, w.field+":ASCENDING")
+		}
+		dir := "ASCENDING"
+		if spec.orderDir == firestore.Desc {
+			dir = "DESCENDING"
+		}
+		parts = append(parts, spec.orderBy+":"+dir)
+		key := firestoreCollection + "|COLLECTION|" + strings.Join(parts, ",")
+		needed[key] = true
+		if !got[key] {
+			t.Fatalf("deploy/firestore.indexes.json missing composite index %q required by query %+v (have %v)", key, f, got)
+		}
+	}
+	for k := range got {
+		if !needed[k] {
+			t.Fatalf("deploy/firestore.indexes.json has unused composite index %q not produced by episodeListQuerySpec", k)
 		}
 	}
 }
@@ -325,9 +353,6 @@ func TestFirestoreInvalidDocumentIDs(t *testing.T) {
 		if _, err := fs.Get(ctx, id); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("Get(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
 		}
-		if err := fs.Update(ctx, &episode.Episode{ID: id}); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Update(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
-		}
 		if _, err := fs.MutateEpisode(ctx, id, func(*episode.Episode) error {
 			t.Fatal("MutateEpisode callback ran for invalid ID")
 			return nil
@@ -339,9 +364,6 @@ func TestFirestoreInvalidDocumentIDs(t *testing.T) {
 		}
 		if _, err := fs.GetPodcast(ctx, id); !errors.Is(err, ErrNotFound) {
 			t.Fatalf("GetPodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
-		}
-		if err := fs.UpdatePodcast(ctx, &podcast.Podcast{ID: id}); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("UpdatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
 		}
 		if _, err := fs.MutatePodcast(ctx, id, func(*podcast.Podcast) error {
 			t.Fatal("MutatePodcast callback ran for invalid ID")

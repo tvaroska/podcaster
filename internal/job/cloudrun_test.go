@@ -3,11 +3,18 @@ package job
 import (
 	"context"
 	"errors"
+	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 
+	longrunningpb "cloud.google.com/go/longrunning/autogen/longrunningpb"
+	run "cloud.google.com/go/run/apiv2"
 	runpb "cloud.google.com/go/run/apiv2/runpb"
+	"google.golang.org/api/option"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 type fakeCloudRunClient struct {
@@ -194,23 +201,76 @@ func TestCloudRunClose(t *testing.T) {
 	}
 }
 
+type fakeRunJobsGRPCServer struct {
+	runpb.UnimplementedJobsServer
+	longrunningpb.UnimplementedOperationsServer
+	mu      sync.Mutex
+	reqs    []*runpb.RunJobRequest
+	opPolls atomic.Int32
+}
+
+func (s *fakeRunJobsGRPCServer) RunJob(_ context.Context, req *runpb.RunJobRequest) (*longrunningpb.Operation, error) {
+	s.mu.Lock()
+	s.reqs = append(s.reqs, req)
+	s.mu.Unlock()
+	return &longrunningpb.Operation{
+		Name: "projects/p/locations/r/operations/exec-pending",
+		Done: false,
+	}, nil
+}
+
+func (s *fakeRunJobsGRPCServer) GetOperation(context.Context, *longrunningpb.GetOperationRequest) (*longrunningpb.Operation, error) {
+	s.opPolls.Add(1)
+	return nil, errors.New("unexpected GetOperation poll")
+}
+
+func (s *fakeRunJobsGRPCServer) WaitOperation(context.Context, *longrunningpb.WaitOperationRequest) (*longrunningpb.Operation, error) {
+	s.opPolls.Add(1)
+	return nil, errors.New("unexpected WaitOperation poll")
+}
+
 func TestCloudRunEnqueueIsFireAndForget(t *testing.T) {
-	// A successful RunJob RPC is enough; the dispatcher must not wait on the
-	// Cloud Run Job execution itself (that is the worker's job).
-	started := make(chan struct{})
-	fake := &fakeCloudRunClient{
-		run: func(ctx context.Context, req *runpb.RunJobRequest) error {
-			close(started)
-			return nil
-		},
+	// Exercise the real gcpJobsClient GAPIC adapter against an in-process gRPC server
+	// returning an unfinished LRO (Done=false): Enqueue must return nil immediately
+	// without polling GetOperation/WaitOperation.
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
 	}
-	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", fake)
-	if err := d.Enqueue(t.Context(), "ep_1"); err != nil {
-		t.Fatal(err)
+	srv := grpc.NewServer()
+	fakeSrv := &fakeRunJobsGRPCServer{}
+	runpb.RegisterJobsServer(srv, fakeSrv)
+	longrunningpb.RegisterOperationsServer(srv, fakeSrv)
+	go func() { _ = srv.Serve(lis) }()
+	t.Cleanup(srv.Stop)
+
+	conn, err := grpc.NewClient(lis.Addr().String(), grpc.WithTransportCredentials(insecure.NewCredentials()))
+	if err != nil {
+		t.Fatalf("grpc.NewClient: %v", err)
 	}
-	select {
-	case <-started:
-	default:
-		t.Fatal("RunJob was not invoked")
+	t.Cleanup(func() { _ = conn.Close() })
+
+	gapicClient, err := run.NewJobsClient(t.Context(), option.WithGRPCConn(conn))
+	if err != nil {
+		t.Fatalf("run.NewJobsClient: %v", err)
+	}
+	d := newCloudRunDispatcher("projects/p/locations/r/jobs/j", &gcpJobsClient{client: gapicClient})
+	t.Cleanup(func() { _ = d.Close() })
+
+	if err := d.Enqueue(t.Context(), "ep_fire_and_forget"); err != nil {
+		t.Fatalf("Enqueue returned error on unfinished LRO: %v", err)
+	}
+	if polls := fakeSrv.opPolls.Load(); polls != 0 {
+		t.Fatalf("Enqueue polled LRO %d times; must be fire-and-forget", polls)
+	}
+	fakeSrv.mu.Lock()
+	defer fakeSrv.mu.Unlock()
+	if len(fakeSrv.reqs) != 1 {
+		t.Fatalf("expected 1 RunJob RPC, got %d", len(fakeSrv.reqs))
+	}
+	gotName := fakeSrv.reqs[0].GetName()
+	gotEnv := fakeSrv.reqs[0].GetOverrides().GetContainerOverrides()[0].GetEnv()[0]
+	if gotName != "projects/p/locations/r/jobs/j" || gotEnv.GetName() != "EPISODE_ID" || gotEnv.GetValue() != "ep_fire_and_forget" {
+		t.Fatalf("unexpected RunJobRequest: name=%q env=%+v", gotName, gotEnv)
 	}
 }

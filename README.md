@@ -231,6 +231,7 @@ make build
 | `AGENT_API_KEY` | `dev-agent-key` | Bearer for REST + MCP (default-feed submit key when `ADMIN_API_KEY` is set; super key otherwise) |
 | `FEED_USERNAME` / `FEED_PASSWORD` | `podcast` / `podcast` | Default show only |
 | `FEED_TOKEN` | `dev-feed-token` *(only when `FEED_PASSWORD` is defaulted)* | Default show `?token=`; derived from `FEED_USERNAME:FEED_PASSWORD` if empty |
+| `DISABLE_DEFAULT_FEED` | `false` | Disables default `/podcast.xml` routes and publishes (for routed-prefix deployments); allows omitting `FEED_*` |
 | `PUBLIC_BASE_URL` | `http://localhost:8080` | Absolute links in RSS. Must be the URL listeners use. |
 | `STORE_BACKEND` | `sqlite` | `firestore` in GCP |
 | `STORAGE_BACKEND` | `local` | `gcs` in GCP |

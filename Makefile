@@ -52,8 +52,10 @@ smoke: build
 			| $(GO) run ./tools/jsonget status); \
 		echo "status=$$STATUS"; \
 		if [ "$$STATUS" = "READY" ]; then break; fi; \
+		if [ "$$STATUS" = "FAILED" ]; then echo "ERROR: episode $$ID failed" >&2; exit 1; fi; \
 		sleep 0.5; \
 	done; \
+	if [ "$$STATUS" != "READY" ]; then echo "ERROR: episode $$ID did not become READY (last status=$$STATUS)" >&2; exit 1; fi; \
 	curl -sS -u "$${FEED_USERNAME:-podcast}:$${FEED_PASSWORD:-podcast}" http://localhost:8080/podcast.xml | head -n 30
 
 docker-up:

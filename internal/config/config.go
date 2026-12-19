@@ -30,13 +30,14 @@ const (
 
 // Config is assembled entirely from environment variables.
 type Config struct {
-	ListenAddr    string
-	PublicBaseURL string
-	AdminAPIKey   string
-	AgentAPIKey   string
-	FeedUsername  string
-	FeedPassword  string
-	FeedToken     string
+	ListenAddr         string
+	PublicBaseURL      string
+	AdminAPIKey        string
+	AgentAPIKey        string
+	FeedUsername       string
+	FeedPassword       string
+	FeedToken          string
+	DisableDefaultFeed bool
 
 	StoreBackend string
 	SQLitePath   string
@@ -130,6 +131,7 @@ func loadEnv() (*Config, error) {
 		FeedUsername:          strings.TrimSpace(os.Getenv("FEED_USERNAME")),
 		FeedPassword:          strings.TrimSpace(os.Getenv("FEED_PASSWORD")),
 		FeedToken:             strings.TrimSpace(os.Getenv("FEED_TOKEN")),
+		DisableDefaultFeed:    p.boolVal("DISABLE_DEFAULT_FEED", false),
 		StoreBackend:          strings.ToLower(env("STORE_BACKEND", BackendSQLite)),
 		SQLitePath:            env("SQLITE_PATH", "data/podcaster.db"),
 		GCPProject:            first(os.Getenv("GCP_PROJECT"), os.Getenv("GOOGLE_CLOUD_PROJECT")),
@@ -211,26 +213,29 @@ func loadEnv() (*Config, error) {
 	}
 
 	isLocal := c.StoreBackend == BackendSQLite && c.StorageBackend == BackendLocal && c.JobBackend == BackendLocal
-	if isLocal && (dev || c.AgentAPIKey == "" || c.FeedUsername == "" || c.FeedPassword == "") {
+	missingFeed := !c.DisableDefaultFeed && (c.FeedUsername == "" || c.FeedPassword == "")
+	if isLocal && (dev || c.AgentAPIKey == "" || missingFeed) {
 		if c.AgentAPIKey == "" {
 			c.AgentAPIKey = "dev-agent-key"
 			c.DevDefaults = true
 		}
-		if c.FeedUsername == "" {
-			c.FeedUsername = "podcast"
-			c.DevDefaults = true
-		}
-		passwordDefaulted := false
-		if c.FeedPassword == "" {
-			c.FeedPassword = "podcast"
-			passwordDefaulted = true
-			c.DevDefaults = true
-		}
-		// Only inject the documented dev feed token when the feed password itself
-		// was defaulted; explicit passwords derive their own token when FEED_TOKEN is empty.
-		if c.FeedToken == "" && passwordDefaulted {
-			c.FeedToken = "dev-feed-token"
-			c.DevDefaults = true
+		if !c.DisableDefaultFeed {
+			if c.FeedUsername == "" {
+				c.FeedUsername = "podcast"
+				c.DevDefaults = true
+			}
+			passwordDefaulted := false
+			if c.FeedPassword == "" {
+				c.FeedPassword = "podcast"
+				passwordDefaulted = true
+				c.DevDefaults = true
+			}
+			// Only inject the documented dev feed token when the feed password itself
+			// was defaulted; explicit passwords derive their own token when FEED_TOKEN is empty.
+			if c.FeedToken == "" && passwordDefaulted {
+				c.FeedToken = "dev-feed-token"
+				c.DevDefaults = true
+			}
 		}
 		if dev {
 			c.DevDefaults = true
@@ -346,7 +351,7 @@ func (c *Config) Validate() error {
 	if c.AdminAPIKey != "" && c.AdminAPIKey == c.AgentAPIKey {
 		return fmt.Errorf("ADMIN_API_KEY must differ from AGENT_API_KEY")
 	}
-	if c.FeedUsername == "" || c.FeedPassword == "" {
+	if !c.DisableDefaultFeed && (c.FeedUsername == "" || c.FeedPassword == "") {
 		return fmt.Errorf("FEED_USERNAME and FEED_PASSWORD are required")
 	}
 	if err := validatePublicBaseURL(c.PublicBaseURL, c.isCloudBackend() && !c.AllowCloudDevDefaults); err != nil {

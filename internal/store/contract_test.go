@@ -18,7 +18,7 @@ import (
 func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 	t.Helper()
 
-	t.Run("EpisodeCRUDAndUpdatePreservesCreatedAt", func(t *testing.T) {
+	t.Run("EpisodeCRUDAndMutatePreservesCreatedAt", func(t *testing.T) {
 		ctx := t.Context()
 		s := newStore(t)
 
@@ -64,36 +64,33 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("missing Get: got %v, want ErrNotFound", err)
 		}
 
-		// Update mutable fields; attempt to overwrite CreatedAt must be ignored so CreatedAt is preserved.
+		// MutateEpisode updates mutable fields while preserving CreatedAt.
 		pub := created.Add(2 * time.Minute)
-		updated := *got
-		updated.Title = "Contract Episode v2"
-		updated.Description = "Updated notes"
-		updated.Status = episode.StatusReady
-		updated.AudioURI = "audio/ep_contract_1.mp3"
-		updated.DurationSeconds = 42.25
-		updated.FileSizeBytes = 678900
-		updated.ContentType = "audio/mpeg"
-		updated.Chapters = []episode.Chapter{{StartSeconds: 0, Title: "Only Chapter"}}
-		updated.DispatchCount = 2
-		updated.CreatedAt = time.Time{} // must not clobber stored CreatedAt
-		updated.PublishedAt = &pub
-		if err := s.Update(ctx, &updated); err != nil {
-			t.Fatalf("Update: %v", err)
-		}
-
-		after, err := s.Get(ctx, ep.ID)
+		after, err := s.MutateEpisode(ctx, ep.ID, func(cur *episode.Episode) error {
+			cur.Title = "Contract Episode v2"
+			cur.Description = "Updated notes"
+			cur.Status = episode.StatusReady
+			cur.AudioURI = "audio/ep_contract_1.mp3"
+			cur.DurationSeconds = 42.25
+			cur.FileSizeBytes = 678900
+			cur.ContentType = "audio/mpeg"
+			cur.Chapters = []episode.Chapter{{StartSeconds: 0, Title: "Only Chapter"}}
+			cur.DispatchCount = 2
+			cur.CreatedAt = time.Time{} // must not clobber stored CreatedAt
+			cur.PublishedAt = &pub
+			return nil
+		})
 		if err != nil {
-			t.Fatalf("Get after Update: %v", err)
+			t.Fatalf("MutateEpisode: %v", err)
 		}
 		if after.Title != "Contract Episode v2" || after.Status != episode.StatusReady ||
 			after.AudioURI != "audio/ep_contract_1.mp3" || len(after.Chapters) != 1 || after.DispatchCount != 2 ||
 			!after.CreatedAt.Equal(created) || after.PublishedAt == nil || !after.PublishedAt.Equal(pub) {
-			t.Fatalf("after Update mismatch: %+v", after)
+			t.Fatalf("after MutateEpisode mismatch: %+v", after)
 		}
-
-		if err := s.Update(ctx, &episode.Episode{ID: "ep_nonexistent", Title: "Ghost"}); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("Update missing: got %v, want ErrNotFound", err)
+		reloaded, err := s.Get(ctx, ep.ID)
+		if err != nil || reloaded.Title != "Contract Episode v2" || !reloaded.CreatedAt.Equal(created) {
+			t.Fatalf("Get after MutateEpisode: %+v err=%v", reloaded, err)
 		}
 	})
 
@@ -388,11 +385,13 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			t.Fatalf("blank submit key: got %v, want ErrNotFound", err)
 		}
 
-		alice.Title = "Alice Show v2"
-		alice.SubmitKey = "sk_alice_v2"
-		alice.CreatedAt = time.Time{} // must preserve stored CreatedAt
-		if err := s.UpdatePodcast(ctx, alice); err != nil {
-			t.Fatalf("UpdatePodcast: %v", err)
+		if _, err := s.MutatePodcast(ctx, "alice", func(p *podcast.Podcast) error {
+			p.Title = "Alice Show v2"
+			p.SubmitKey = "sk_alice_v2"
+			p.CreatedAt = time.Time{} // must preserve stored CreatedAt
+			return nil
+		}); err != nil {
+			t.Fatalf("MutatePodcast: %v", err)
 		}
 		got, err := s.GetPodcast(ctx, "alice")
 		if err != nil || got.Title != "Alice Show v2" || got.SubmitKey != "sk_alice_v2" || !got.CreatedAt.Equal(base) {
@@ -404,8 +403,8 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 		if _, err := s.GetPodcastBySubmitKey(ctx, "sk_alice_v2"); err != nil {
 			t.Fatalf("rotated new submit key should succeed: %v", err)
 		}
-		if err := s.UpdatePodcast(ctx, &podcast.Podcast{ID: "missing", Title: "Missing"}); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("UpdatePodcast missing: got %v, want ErrNotFound", err)
+		if _, err := s.MutatePodcast(ctx, "missing", func(p *podcast.Podcast) error { return nil }); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("MutatePodcast missing: got %v, want ErrNotFound", err)
 		}
 	})
 
@@ -416,9 +415,6 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			if _, err := s.Get(ctx, id); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("Get(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
 			}
-			if err := s.Update(ctx, &episode.Episode{ID: id}); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("Update(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
-			}
 			if _, err := s.MutateEpisode(ctx, id, func(*episode.Episode) error { return nil }); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("MutateEpisode(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
 			}
@@ -427,9 +423,6 @@ func runStoreContractSuite(t *testing.T, newStore func(t *testing.T) Store) {
 			}
 			if _, err := s.GetPodcast(ctx, id); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("GetPodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
-			}
-			if err := s.UpdatePodcast(ctx, &podcast.Podcast{ID: id}); !errors.Is(err, ErrNotFound) {
-				t.Fatalf("UpdatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
 			}
 			if _, err := s.MutatePodcast(ctx, id, func(*podcast.Podcast) error { return nil }); !errors.Is(err, ErrNotFound) {
 				t.Fatalf("MutatePodcast(%q) = %v, want ErrNotFound", id[:min(32, len(id))], err)
@@ -477,7 +470,7 @@ func TestFirestoreEmulatorStoreContract(t *testing.T) {
 	})
 
 	// Pin Firestore equality behaviour on a raw legacy document missing podcast_id;
-	// Update backfills explicit "" so OnlyDefault includes it.
+	// MutateEpisode backfills explicit "" so OnlyDefault includes it.
 	t.Run("LegacyMissingPodcastIDDocument", func(t *testing.T) {
 		ctx := t.Context()
 		project := fmt.Sprintf("podcaster-legacy-%d", time.Now().UnixNano())
@@ -509,9 +502,11 @@ func TestFirestoreEmulatorStoreContract(t *testing.T) {
 		if len(before) != 0 {
 			t.Fatalf("expected Firestore equality filter to skip doc missing podcast_id, got %v", idsOf(before))
 		}
-		// Backfilling via Update writes explicit podcast_id: "" so OnlyDefault includes it.
-		if err := s.Update(ctx, got); err != nil {
-			t.Fatalf("Update legacy doc backfill: %v", err)
+		// Backfilling via MutateEpisode writes explicit podcast_id: "" so OnlyDefault includes it.
+		if _, err := s.MutateEpisode(ctx, "ep_legacy_no_pid", func(cur *episode.Episode) error {
+			return nil
+		}); err != nil {
+			t.Fatalf("MutateEpisode legacy doc backfill: %v", err)
 		}
 		after, err := s.List(ctx, episode.ListFilter{OnlyDefault: true, Limit: 10})
 		if err != nil {

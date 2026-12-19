@@ -179,6 +179,41 @@ func (s *Firestore) Get(ctx context.Context, id string) (*episode.Episode, error
 	return fromDoc(d), nil
 }
 
+type fsQueryWhere struct {
+	field string
+	op    string
+	value any
+}
+
+type fsQuerySpec struct {
+	wheres   []fsQueryWhere
+	orderBy  string
+	orderDir firestore.Direction
+}
+
+func episodeListQuerySpec(f episode.ListFilter) fsQuerySpec {
+	var spec fsQuerySpec
+	if f.OnlyDefault {
+		spec.wheres = append(spec.wheres, fsQueryWhere{field: "podcast_id", op: "==", value: ""})
+	} else if f.PodcastID != "" {
+		spec.wheres = append(spec.wheres, fsQueryWhere{field: "podcast_id", op: "==", value: f.PodcastID})
+	}
+	if f.Status != "" {
+		spec.wheres = append(spec.wheres, fsQueryWhere{field: "status", op: "==", value: string(normalizeStatus(f.Status))})
+	} else if len(f.Statuses) == 1 {
+		spec.wheres = append(spec.wheres, fsQueryWhere{field: "status", op: "==", value: string(normalizeStatus(f.Statuses[0]))})
+	} else if len(f.Statuses) > 1 {
+		vals := make([]string, len(f.Statuses))
+		for i, st := range f.Statuses {
+			vals[i] = string(normalizeStatus(st))
+		}
+		spec.wheres = append(spec.wheres, fsQueryWhere{field: "status", op: "in", value: vals})
+	}
+	spec.orderBy = "created_at"
+	spec.orderDir = firestore.Desc
+	return spec
+}
+
 func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.Episode, error) {
 	limit := f.Limit
 	if limit <= 0 {
@@ -190,24 +225,12 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 	if offset < 0 {
 		offset = 0
 	}
+	spec := episodeListQuerySpec(f)
 	q := s.col().Query
-	if f.OnlyDefault {
-		q = q.Where("podcast_id", "==", "")
-	} else if f.PodcastID != "" {
-		q = q.Where("podcast_id", "==", f.PodcastID)
+	for _, w := range spec.wheres {
+		q = q.Where(w.field, w.op, w.value)
 	}
-	if f.Status != "" {
-		q = q.Where("status", "==", string(normalizeStatus(f.Status)))
-	} else if len(f.Statuses) == 1 {
-		q = q.Where("status", "==", string(normalizeStatus(f.Statuses[0])))
-	} else if len(f.Statuses) > 1 {
-		vals := make([]string, len(f.Statuses))
-		for i, st := range f.Statuses {
-			vals[i] = string(normalizeStatus(st))
-		}
-		q = q.Where("status", "in", vals)
-	}
-	q = q.OrderBy("created_at", firestore.Desc)
+	q = q.OrderBy(spec.orderBy, spec.orderDir)
 	// When filtering on the cancelled: error prefix, stream without Firestore
 	// Limit/Offset so matching rows behind newer siblings are never dropped.
 	if f.Cancelled == nil {
@@ -251,31 +274,6 @@ func (s *Firestore) List(ctx context.Context, f episode.ListFilter) ([]*episode.
 		}
 	}
 	return out, nil
-}
-
-func (s *Firestore) Update(ctx context.Context, ep *episode.Episode) error {
-	if !validFirestoreDocID(ep.ID) {
-		return ErrNotFound
-	}
-	ref := s.col().Doc(ep.ID)
-	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		snap, err := tx.Get(ref)
-		if err != nil {
-			if status.Code(err) == codes.NotFound {
-				return ErrNotFound
-			}
-			return err
-		}
-		var existing fsDoc
-		if err := snap.DataTo(&existing); err != nil {
-			return err
-		}
-		doc := toDoc(ep)
-		if !existing.CreatedAt.IsZero() {
-			doc.CreatedAt = existing.CreatedAt.UTC()
-		}
-		return tx.Set(ref, doc)
-	})
 }
 
 func (s *Firestore) MutateEpisode(ctx context.Context, id string, fn func(ep *episode.Episode) error) (*episode.Episode, error) {
@@ -428,31 +426,6 @@ func (s *Firestore) ListPodcasts(ctx context.Context) ([]*podcast.Podcast, error
 		out = append(out, podcastFromDoc(d))
 	}
 	return out, nil
-}
-
-func (s *Firestore) UpdatePodcast(ctx context.Context, p *podcast.Podcast) error {
-	if !validFirestoreDocID(p.ID) {
-		return ErrNotFound
-	}
-	ref := s.podcasts().Doc(p.ID)
-	return s.client.RunTransaction(ctx, func(ctx context.Context, tx *firestore.Transaction) error {
-		snap, err := tx.Get(ref)
-		if err != nil {
-			if status.Code(err) == codes.NotFound {
-				return ErrNotFound
-			}
-			return err
-		}
-		var existing fsPodcastDoc
-		if err := snap.DataTo(&existing); err != nil {
-			return err
-		}
-		doc := toPodcastDoc(p)
-		if !existing.CreatedAt.IsZero() {
-			doc.CreatedAt = existing.CreatedAt.UTC()
-		}
-		return tx.Set(ref, doc)
-	})
 }
 
 func (s *Firestore) MutatePodcast(ctx context.Context, id string, fn func(p *podcast.Podcast) error) (*podcast.Podcast, error) {

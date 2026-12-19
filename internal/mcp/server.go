@@ -38,9 +38,15 @@ func toolErrorResult(msg string) *mcpsdk.CallToolResult {
 	}
 }
 
+func defaultFeedDisabled(a *app.App) bool {
+	return a != nil && a.Cfg != nil && a.Cfg.DisableDefaultFeed
+}
+
 func mapToolError(a *app.App, op string, err error, notFoundMsg, conflictMsg, fallbackMsg string) (*mcpsdk.CallToolResult, error) {
 	kind, msg := app.ClassifyError(err, fallbackMsg)
 	switch kind {
+	case app.ErrKindForbidden:
+		return toolErrorResult("forbidden: " + msg), nil
 	case app.ErrKindValidation:
 		return toolErrorResult(msg), nil
 	case app.ErrKindNotFound:
@@ -62,6 +68,8 @@ func mapToolError(a *app.App, op string, err error, notFoundMsg, conflictMsg, fa
 func mapMethodError(a *app.App, op string, err error, notFoundMsg, conflictMsg, fallbackMsg string) error {
 	kind, msg := app.ClassifyError(err, fallbackMsg)
 	switch kind {
+	case app.ErrKindForbidden:
+		return errors.New("forbidden: " + msg)
 	case app.ErrKindValidation:
 		return errors.New(msg)
 	case app.ErrKindNotFound:
@@ -300,11 +308,18 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 		podcastID := strings.ToLower(strings.TrimSpace(in.PodcastID))
 		switch p.Role {
 		case auth.RoleDefaultSubmitter:
+			if defaultFeedDisabled(a) {
+				return toolErrorResult("forbidden: default feed is disabled"), PublishOutput{}, nil
+			}
 			if podcastID != "" {
 				return &mcpsdk.CallToolResult{
 					IsError: true,
 					Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: "forbidden: default submit key cannot publish to a user podcast"}},
 				}, PublishOutput{}, nil
+			}
+		case auth.RoleAdmin:
+			if defaultFeedDisabled(a) && podcastID == "" {
+				return toolErrorResult("forbidden: default feed is disabled; specify podcast_id"), PublishOutput{}, nil
 			}
 		case auth.RolePodcastSubmitter:
 			if podcastID == "" {
@@ -398,6 +413,9 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
 			}, GetStatusOutput{}, nil
 		}
+		if p.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+			return toolErrorResult("forbidden: default feed is disabled"), GetStatusOutput{}, nil
+		}
 		id := strings.TrimSpace(in.EpisodeID)
 		if id == "" {
 			return &mcpsdk.CallToolResult{
@@ -453,6 +471,9 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 		}
 		switch p.Role {
 		case auth.RoleDefaultSubmitter:
+			if defaultFeedDisabled(a) {
+				return toolErrorResult("forbidden: default feed is disabled"), ListEpisodesOutput{}, nil
+			}
 			if filter.PodcastID != "" {
 				return &mcpsdk.CallToolResult{
 					IsError: true,
@@ -460,6 +481,10 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 				}, ListEpisodesOutput{}, nil
 			}
 			filter.OnlyDefault = true
+		case auth.RoleAdmin:
+			if defaultFeedDisabled(a) && filter.OnlyDefault {
+				return toolErrorResult("forbidden: default feed is disabled"), ListEpisodesOutput{}, nil
+			}
 		case auth.RolePodcastSubmitter:
 			if filter.OnlyDefault || (filter.PodcastID != "" && filter.PodcastID != p.PodcastID) {
 				return &mcpsdk.CallToolResult{
@@ -661,6 +686,9 @@ func NewServer(a *app.App) (*mcpsdk.Server, error) {
 				IsError: true,
 				Content: []mcpsdk.Content{&mcpsdk.TextContent{Text: err.Error()}},
 			}, GetStatusOutput{}, nil
+		}
+		if pr.Role == auth.RoleDefaultSubmitter && defaultFeedDisabled(a) {
+			return toolErrorResult("forbidden: default feed is disabled"), GetStatusOutput{}, nil
 		}
 		id := strings.TrimSpace(in.EpisodeID)
 		if id == "" {

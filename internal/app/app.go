@@ -7,6 +7,8 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 	"unicode/utf8"
 
@@ -38,13 +40,21 @@ const (
 	ErrKindNotFound
 	ErrKindAlreadyExists
 	ErrKindConflict
+	ErrKindForbidden
 )
+
+// ErrDefaultFeedDisabled is returned when an operation targets the default feed
+// while DISABLE_DEFAULT_FEED is enabled.
+var ErrDefaultFeedDisabled = errors.New("default feed is disabled; specify podcast_id")
 
 // ClassifyError maps an application or store error into a client-safe ErrorKind
 // and message without leaking raw database or filesystem error strings.
 func ClassifyError(err error, fallback string) (ErrorKind, string) {
 	if err == nil {
 		return ErrKindInternal, ""
+	}
+	if errors.Is(err, ErrDefaultFeedDisabled) {
+		return ErrKindForbidden, ErrDefaultFeedDisabled.Error()
 	}
 	var ve *episode.ValidationError
 	if errors.As(err, &ve) {
@@ -80,16 +90,20 @@ func (e *DeferredEnqueueError) Unwrap() error { return e.Err }
 
 // App is the control-plane core shared by REST and MCP.
 type App struct {
-	Cfg           *config.Config
-	Store         store.Store
-	Storage       storage.Storage
-	Jobs          job.Dispatcher
-	Worker        *worker.Worker
-	Engine        tts.Engine
-	MaxDispatches int
-	Log           *slog.Logger
-	closers       []io.Closer
-	localJob      *job.LocalDispatcher
+	Cfg            *config.Config
+	Store          store.Store
+	Storage        storage.Storage
+	Jobs           job.Dispatcher
+	Worker         *worker.Worker
+	Engine         tts.Engine
+	MaxDispatches  int
+	Log            *slog.Logger
+	closers        []io.Closer
+	localJob       *job.LocalDispatcher
+	hasDeferred    atomic.Bool
+	deferredWake   chan struct{}
+	deferredCancel context.CancelFunc
+	deferredWG     sync.WaitGroup
 }
 
 func (a *App) logger() *slog.Logger {
@@ -108,6 +122,10 @@ func (a *App) baseURL() string {
 
 // CreateEpisode validates, persists a PENDING record, and enqueues TTS.
 func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episode.Episode, error) {
+	in.PodcastID = strings.ToLower(strings.TrimSpace(in.PodcastID))
+	if in.PodcastID == "" && a.Cfg != nil && a.Cfg.DisableDefaultFeed {
+		return nil, ErrDefaultFeedDisabled
+	}
 	in.Title = strings.TrimSpace(in.Title)
 	in.Description = strings.TrimSpace(in.Description)
 	in.Content = strings.TrimSpace(in.Content)
@@ -122,7 +140,6 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 	if in.VoiceID == "" {
 		in.VoiceID = a.Cfg.DefaultVoice
 	}
-	in.PodcastID = strings.ToLower(strings.TrimSpace(in.PodcastID))
 	if in.PodcastID != "" {
 		if _, err := a.Store.GetPodcast(ctx, in.PodcastID); err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -178,6 +195,7 @@ func (a *App) CreateEpisode(ctx context.Context, in episode.CreateInput) (*episo
 			cur.DispatchCount = 0
 			return nil
 		})
+		a.hasDeferred.Store(true)
 		return ep, &DeferredEnqueueError{EpisodeID: ep.ID, Err: err}
 	}
 	a.logger().Info("episode queued", "episode_id", ep.ID, "title", ep.Title, "podcast_id", ep.PodcastID)
@@ -580,6 +598,10 @@ func (a *App) AddCloser(c io.Closer) {
 }
 
 func (a *App) Close() error {
+	if a.deferredCancel != nil {
+		a.deferredCancel()
+		a.deferredWG.Wait()
+	}
 	if a.localJob != nil {
 		a.localJob.Close()
 	}
@@ -724,10 +746,51 @@ func openEngine(cfg *config.Config) (tts.Engine, error) {
 	}
 }
 
+func (a *App) wakeDeferred() {
+	if a.deferredWake == nil {
+		return
+	}
+	select {
+	case a.deferredWake <- struct{}{}:
+	default:
+	}
+}
+
+func (a *App) startLocalDeferredLoop(ctx context.Context) {
+	a.deferredWake = make(chan struct{}, 1)
+	a.deferredWG.Add(1)
+	go func() {
+		defer a.deferredWG.Done()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-a.deferredWake:
+				if !a.hasDeferred.Swap(false) {
+					continue
+				}
+				retryCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+				_ = a.ReconcileDeferred(retryCtx)
+				cancel()
+			}
+		}
+	}()
+}
+
 func (a *App) openDispatcher(ctx context.Context, cfg *config.Config) (job.Dispatcher, error) {
 	switch cfg.JobBackend {
 	case config.BackendLocal:
-		d := job.NewLocal(a.Worker.Process, 1, cfg.WorkerTimeout, a.Log)
+		loopCtx, cancel := context.WithCancel(context.Background())
+		a.deferredCancel = cancel
+		a.startLocalDeferredLoop(loopCtx)
+		proc := func(jobCtx context.Context, id string) error {
+			err := a.Worker.Process(jobCtx, id)
+			if a.hasDeferred.Load() {
+				a.wakeDeferred()
+			}
+			return err
+		}
+		d := job.NewLocal(proc, 1, cfg.WorkerTimeout, a.Log)
 		a.localJob = d
 		return d, nil
 	case config.BackendNoop:

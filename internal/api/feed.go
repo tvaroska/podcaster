@@ -33,7 +33,7 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 	filter := episode.ListFilter{Status: episode.StatusReady, Limit: feedPageSize}
 	ch := rss.Channel{
 		Title:       h.Cfg.PodcastTitle,
-		Link:        base,
+		Link:        base + "/podcast.xml",
 		Description: h.Cfg.PodcastDescription,
 		Language:    h.Cfg.PodcastLanguage,
 		Author:      h.Cfg.PodcastAuthor,
@@ -56,7 +56,7 @@ func (h *Handler) podcastXML(w http.ResponseWriter, r *http.Request) {
 		if show.Author != "" {
 			ch.Author = show.Author
 		}
-		ch.Link = base + "/p/" + show.ID
+		ch.Link = base + show.FeedPath()
 		ch.FeedURL = base + show.FeedPath()
 		coverURL := base + show.CoverPath()
 		if show.ImageURL != "" {
@@ -186,6 +186,7 @@ func (h *Handler) audio(w http.ResponseWriter, r *http.Request) {
 			http.NotFound(w, r)
 			return
 		}
+		h.logger().Error("load episode for audio", "err", err, "episode_id", id)
 		http.Error(w, "storage error", http.StatusInternalServerError)
 		return
 	}
@@ -380,14 +381,9 @@ func parseAudioFile(file string) (id string, ok bool) {
 	if file == "" || strings.Contains(file, "/") || strings.Contains(file, "..") {
 		return "", false
 	}
-	switch {
-	case strings.HasSuffix(file, ".mp3"):
-		return strings.TrimSuffix(file, ".mp3"), true
-	case strings.HasSuffix(file, ".wav"):
-		return strings.TrimSuffix(file, ".wav"), true
-	case strings.HasSuffix(file, ".aac"):
-		return strings.TrimSuffix(file, ".aac"), true
-	default:
-		return "", false
+	if strings.HasSuffix(file, ".mp3") {
+		id = strings.TrimSuffix(file, ".mp3")
+		return id, id != ""
 	}
+	return "", false
 }

@@ -9,7 +9,7 @@
 #   --task-timeout=30m \
 #   --cpu=2 \
 #   --memory=2Gi \
-#   --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET
+#   --set-env-vars=STORE_BACKEND=firestore,STORAGE_BACKEND=gcs,JOB_BACKEND=local,TTS_ENGINE=kokoro,GCP_PROJECT=$PROJECT,GCS_BUCKET=$BUCKET,WORKER_TIMEOUT=30m,WORKER_MAX_RETRIES=1
 #
 # No Secret Manager secrets are needed on the worker (it never serves HTTP/RSS).
 # The control plane injects EPISODE_ID per execution via RunJob overrides.
@@ -38,6 +38,10 @@ spec:
                   value: local
                 - name: TTS_ENGINE
                   value: kokoro
+                - name: WORKER_TIMEOUT
+                  value: 30m
+                - name: WORKER_MAX_RETRIES
+                  value: "1"
               resources:
                 limits:
                   cpu: "2"

@@ -242,7 +242,7 @@ Content-Type: application/json
 | `category` | no | Shown in the RSS `<category>`, and prefixed to `<description>` only when `description` is omitted. |
 | `image_url` | no | Optional per-episode artwork (`http://` or `https://` URL, or inline `data:image/png;base64,...` / `data:image/jpeg;base64,...` up to 5 MiB), rendered as `<itunes:image>` on the RSS `<item>`. Inline data URIs are stored in object storage and rewritten to `/episodes/{id}/cover.png` (or `/p/{podcast_id}/episodes/{id}/cover.png`). |
 | `chapters` | no | Optional array of up to 500 chapter markers (`[{"start_seconds": 0, "title": "Intro", "url": "https://...", "image_url": "https://..."}]`). Each chapter requires `start_seconds >= 0` and non-empty `title` (`<= MAX_TITLE_LENGTH`), with optional `http://` or `https://` `url` and `image_url`. When `content` also includes inline `[CHAPTER: <Title>]` markers, the worker resolves exact sample-accurate `start_seconds` and merges any matching chapter `url` / `image_url` metadata. |
-| `podcast_id` | no | Show slug. Empty publishes to the default `/podcast.xml` feed. |
+| `podcast_id` | no | Show slug. Empty publishes to the default `/podcast.xml` feed (rejected with `403` when `DISABLE_DEFAULT_FEED=true`). |
 
 Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (`413`, shared with `/mcp`), and large writes (`> 256 KiB`) are concurrency-limited (`2` concurrent slots across REST writes and `POST /mcp`, returning `429 Too Many Requests` with `Retry-After: 1`).
 
@@ -263,6 +263,7 @@ Unknown JSON fields are rejected (`400`). Request bodies are capped at `8 MiB` (
 | --- | --- |
 | `400` | Malformed JSON |
 | `401` | Bad bearer token |
+| `403` | Caller key is not authorized for the target show, or default feed is disabled (`DISABLE_DEFAULT_FEED=true`) |
 | `413` | Request body exceeds `8 MiB` |
 | `422` | Validation error (`{"error":"content: content must be at least 10 characters"}` or `{"error":"podcast_id: podcast not found"}`) |
 | `429` | Too many concurrent large uploads (`> 256 KiB`); retry after `Retry-After` seconds |
@@ -375,7 +376,7 @@ Enclosure URLs are `/p/{id}/audio/{episode_id}.mp3?token=...`. Channel cover `<i
 
 ### `GET /podcast.xml` (alias `GET /feed.xml`)
 
-Default show RSS. Up to the 1,000 newest `READY` episodes **without** a `podcast_id` (`HEAD` returns headers without rendering the body). Auth: `FEED_USERNAME` / `FEED_PASSWORD` (Basic) or `?token=` (`FEED_TOKEN` or derived token).
+Default show RSS. Up to the 1,000 newest `READY` episodes **without** a `podcast_id` (`HEAD` returns headers without rendering the body). Auth: `FEED_USERNAME` / `FEED_PASSWORD` (Basic) or `?token=` (`FEED_TOKEN` or derived token). Returns `404` (along with `/audio/*`, `/episodes/*`, and `/cover.png`) when `DISABLE_DEFAULT_FEED=true`.
 
 Notable channel tags:
 
@@ -539,7 +540,18 @@ Accessible with the Super Key (returns updated secrets) or that show's `submit_k
   "episode_id": "ep_8f9a2b1c0d1e2f3a",
   "podcast_id": "alice",
   "created_at": "2026-09-26T13:30:00Z",
-  "message": "Batch job initialized. Episode will appear in the feed once synthesis completes."
+  "message": "Batch job initialized. Episode will appear in the feed once synthesis completes.",
+  "task": {
+    "taskId": "ep_8f9a2b1c0d1e2f3a",
+    "status": "working",
+    "statusMessage": "Queued for Kokoro-82M synthesis",
+    "createdAt": "2026-09-26T13:30:00Z",
+    "lastUpdatedAt": "2026-09-26T13:30:00Z",
+    "pollInterval": 5000,
+    "resourceUri": "podcast://shows/alice/episodes/ep_8f9a2b1c0d1e2f3a",
+    "chaptersUri": "podcast://shows/alice/episodes/ep_8f9a2b1c0d1e2f3a/chapters.json",
+    "transcriptUri": "podcast://shows/alice/episodes/ep_8f9a2b1c0d1e2f3a/transcript"
+  }
 }
 ```
 
